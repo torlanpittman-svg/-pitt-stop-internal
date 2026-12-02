@@ -296,8 +296,8 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
         ) : (
           <span className="min-w-0 flex-1 text-white text-[15px] leading-snug break-words min-h-11 flex items-center">{part.description}</span>
         )}
-        {attachedTo && isInstallationLabor(attachedTo) ? (
-          // Nested under Installation Labor: a small muted × right after the price (44px target; same handler, confirmation and permissions).
+        {attachedTo ? (
+          // Attached service parts: a small muted × right after the price (44px target; same handler, confirmation and permissions).
           <span className="shrink-0 flex items-center">
             <span className="min-h-11 flex items-center tabular-nums text-[15px]">{partPrice(part, { readOnly: !canEdit })}</span>
             <button type="button" disabled={busy} onClick={() => askRemovePart(part)} aria-label={`Remove ${part.description}`}

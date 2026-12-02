@@ -256,7 +256,7 @@ describe('Job screen — Installation Labor with attached parts is a collapsed d
     for (const b of lab.match(/<button[\s\S]*?<\/button>/g) ?? []) expect(b).not.toContain('data-service-price')
   })
 
-  it('other services are unchanged — without parts, and WITH parts: name opens the editor, parts always shown, red Remove', () => {
+  it('other services are unchanged — without parts, and WITH parts: name opens the editor, parts always shown, labelled ×', () => {
     const html = panel({ view: view(LABOR, PARTS), onSavePrice: save })
     expect(html.match(/data-parts-toggle/g)).toHaveLength(1)
     expect(html.match(/data-edit-service/g)).toHaveLength(1)
@@ -267,7 +267,7 @@ describe('Job screen — Installation Labor with attached parts is a collapsed d
     expect(carpet).not.toContain('aria-expanded')
     expect(carpet).toMatch(/<button[^>]*aria-label="Edit Replace Carpet"[^>]*>Replace Carpet<\/button>/)
     expect(carpet).toMatch(/<ul id="[^"]+" aria-label="Parts for Replace Carpet"/)   // not hidden
-    expect(carpet).toMatch(/<button[^>]*aria-label="Remove Carpet kit"[^>]*>Remove<\/button>/)
+    expect(carpet).toMatch(/<button[^>]*aria-label="Remove Carpet kit"[^>]*>[\s\S]*?<svg/)
     // a viewer who can't see parts gets no empty disclosure
     expect(panel({ partsVisible: false, view: view(LABOR, PARTS) })).not.toContain('data-parts-toggle')
   })
