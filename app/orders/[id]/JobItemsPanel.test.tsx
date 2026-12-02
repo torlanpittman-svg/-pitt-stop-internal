@@ -208,3 +208,82 @@ describe('Job screen — a manager types a service price in its row', () => {
     expect(flat).toContain('In flat total')
   })
 })
+
+describe('Job screen — Installation Labor with attached parts is a collapsed disclosure', () => {
+  const labor = (id: string, title: string, cents: number): ServiceView => ({ ...svc(id, title, cents), role: 'installation' })
+  const LABOR = [labor('lab', 'Installation Labor', 45000), svc('mini', 'Mini Detail', 9900), svc('carpet', 'Replace Carpet', 30000)]
+  const PARTS = [part('p1', 'NGK spark plugs', 'lab'), part('p2', 'Ignition coil', 'lab'), part('p3', 'Shop towels', null), part('p4', 'Carpet kit', 'carpet')]
+  const save = async () => ({ ok: true as const })
+  const row = (html: string, id: string) => html.split(`<li data-service="${id}"`)[1].split('<li data-service="')[0]
+
+  it('starts collapsed: chevron + name are one toggle (aria-expanded=false) that controls the hidden, still-mounted list', () => {
+    const lab = row(panel({ view: view(LABOR, PARTS), onSavePrice: save }), 'lab')
+    const toggle = lab.match(/<button[^>]*data-parts-toggle="lab"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+    expect(toggle).toMatch(/aria-expanded="false"/)
+    expect(toggle).toContain('<svg')
+    expect(toggle).toContain('Installation Labor')
+    const controls = toggle.match(/aria-controls="([^"]+)"/)?.[1]
+    expect(lab).toMatch(new RegExp(`<ul id="${controls}" hidden=""[^>]*aria-label="Parts for Installation Labor"`))
+    expect(lab).toContain('NGK spark plugs')   // every line item is kept, just not shown
+    expect(lab).toContain('Ignition coil')
+  })
+
+  it('is recognised by its catalog role, not its title — a renamed line still collapses, a same-named custom line does not', () => {
+    const renamed = panel({ view: view([labor('lab', 'Tune-up labor', 45000)], [part('p1', 'NGK spark plugs', 'lab')]) })
+    expect(renamed).toMatch(/data-parts-toggle="lab"/)
+    expect(renamed).toContain('aria-label="Edit Tune-up labor"')
+    const lookalike = panel({ view: view([svc('x', 'Installation Labor', 45000)], [part('p1', 'NGK spark plugs', 'x')]) })
+    expect(lookalike).not.toContain('data-parts-toggle')
+  })
+
+  it('a pencil beside the label opens the editor: its own labelled button, outside the toggle, only with edit access', () => {
+    const lab = row(panel({ view: view(LABOR, PARTS), onSavePrice: save }), 'lab')
+    const pencil = lab.match(/<button[^>]*data-edit-service="lab"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+    expect(pencil).toMatch(/aria-label="Edit Installation Labor"/)
+    expect(pencil).toContain('<svg')
+    expect(lab.match(/<button[^>]*data-parts-toggle[\s\S]*?<\/button>/)?.[0]).not.toContain('data-edit-service')
+    const employee = row(panel({ view: view(LABOR, PARTS), manager: false, canEdit: false }), 'lab')
+    expect(employee).toMatch(/data-parts-toggle="lab"/)        // still collapsible to look at
+    expect(employee).not.toContain('data-edit-service')
+    expect(employee).not.toContain('Edit Installation Labor')
+  })
+
+  it('the price box stays in the row, outside the toggle and the pencil, while collapsed', () => {
+    const lab = row(panel({ view: view(LABOR, PARTS), onSavePrice: save }), 'lab')
+    const box = lab.match(/<input[^>]*data-service-price="lab"[^>]*>/)?.[0] ?? ''
+    expect(box).toMatch(/value="450.00"/)
+    expect(box).not.toMatch(/disabled/)
+    for (const b of lab.match(/<button[\s\S]*?<\/button>/g) ?? []) expect(b).not.toContain('data-service-price')
+  })
+
+  it('other services are unchanged — without parts, and WITH parts: name opens the editor, parts always shown, red Remove', () => {
+    const html = panel({ view: view(LABOR, PARTS), onSavePrice: save })
+    expect(html.match(/data-parts-toggle/g)).toHaveLength(1)
+    expect(html.match(/data-edit-service/g)).toHaveLength(1)
+    const mini = row(html, 'mini')
+    expect(mini).not.toContain('aria-expanded')
+    expect(mini).toContain('aria-label="Edit Mini Detail"')
+    const carpet = row(html, 'carpet')
+    expect(carpet).not.toContain('aria-expanded')
+    expect(carpet).toMatch(/<button[^>]*aria-label="Edit Replace Carpet"[^>]*>Replace Carpet<\/button>/)
+    expect(carpet).toMatch(/<ul id="[^"]+" aria-label="Parts for Replace Carpet"/)   // not hidden
+    expect(carpet).toMatch(/<button[^>]*aria-label="Remove Carpet kit"[^>]*>Remove<\/button>/)
+    // a viewer who can't see parts gets no empty disclosure
+    expect(panel({ partsVisible: false, view: view(LABOR, PARTS) })).not.toContain('data-parts-toggle')
+  })
+
+  it('Installation Labor parts remove with a labelled × (no "Remove" text); whole-job parts keep their Remove link', () => {
+    const html = panel({ view: view(LABOR, PARTS), onSavePrice: save })
+    const lab = row(html, 'lab').split('</ul>')[0]
+    const remove = lab.match(/<button[^>]*aria-label="Remove NGK spark plugs"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? ''
+    expect(remove).toContain('<svg')
+    expect(remove).not.toContain('Remove</button>')
+    expect(remove).toMatch(/h-11 w-11/)
+    expect(lab).toContain('aria-label="Remove Ignition coil"')
+    expect(html).toMatch(/<button[^>]*aria-label="Remove Shop towels"[^>]*>Remove<\/button>/)
+  })
+
+  it('no hover-revealed Remove on the row: the editor (pencil) carries the mouse/keyboard removal, as on every service', () => {
+    expect(panel({ view: view(LABOR, PARTS), onSavePrice: save })).not.toContain('data-remove-service-button')
+  })
+})

@@ -20,11 +20,14 @@ export type SavePrice = (serviceId: string, cents: number) => Promise<{ ok: true
 
 type Status = { kind: 'idle' } | { kind: 'saving' } | { kind: 'saved' } | { kind: 'error'; msg: string; retry: boolean }
 
-export default function ServicePriceLine({ s, name, onSave }: {
+export default function ServicePriceLine({ s, name, onSave, shiftTabToName = false }: {
   s: ServiceView
-  /** The service's name control (the button that opens its editor). */
+  /** The service's name control (the button that opens its editor, or the parts-list toggle). */
   name: ReactNode
   onSave: SavePrice
+  /** Shift+Tab leaves the box for this row's own name control (the parts-list toggle) instead of the previous
+   *  price box — otherwise a keyboard user could never reach that toggle. Forward Tab is unchanged. */
+  shiftTabToName?: boolean
 }) {
   const ids = useId()
   const server = priceBoxText(s.priceCents)
@@ -75,6 +78,7 @@ export default function ServicePriceLine({ s, name, onSave }: {
     if (e.key === 'Enter') { e.preventDefault(); void commit(); e.currentTarget.select(); return }
     if (e.key === 'Escape') { setText(priceBoxText(live.current.s.priceCents)); setStatus({ kind: 'idle' }); return }
     if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
+    if (e.shiftKey && shiftTabToName) return   // natural order: the row's toggle is the previous stop (leaving the box saves)
     // Tab = save (leaving the box does that) and go straight to the next service's price box.
     const next = neighbourPriceBox(Array.from(document.querySelectorAll<HTMLInputElement>('input[data-service-price]')), e.currentTarget, e.shiftKey)
     if (next) { e.preventDefault(); next.focus() }

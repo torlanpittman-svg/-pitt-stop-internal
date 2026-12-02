@@ -22,12 +22,21 @@
  *   • part removals go through POST /parts `remove` (removeEstimatePartWithLabor: line + record, audited;
  *     once the Job has a QuickBooks invoice an employee can't remove a part — the server enforces it);
  *   • service removals go through the estimate route `remove_service_with_parts` (manager/admin).
- * Part rows deliberately show only name · amount · Remove — no ordering/receiving, no statuses.
+ * Part rows deliberately show only name · amount · remove — no ordering/receiving, no statuses.
+ *
+ * INSTALLATION LABOR only (the catalog role 'installation' — never the title, so a renamed line keeps
+ * working): when it has attached parts it starts COLLAPSED. A chevron sits beside its name, and the
+ * chevron + name are one button that shows / hides the whole parts list (aria-expanded). That is display
+ * only — the list stays mounted (`hidden`), the price box is a separate control that works in both states,
+ * and nothing is saved, removed or re-totalled by opening or closing it. Because that name toggles the list,
+ * a small pencil button beside it opens the same item editor (same edit permission as every other name).
+ * Its nested parts remove with a small muted × right after the price. Every other service — with or without
+ * parts — and the whole-job Parts list are unchanged (name → editor, parts always shown, red Remove).
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { EstimateViewData, PartView, ServiceView } from './estimate/save-feedback'
-import { partPrice, servicePrice } from './estimate/ItemRows'
+import { Chevron, partPrice, servicePrice } from './estimate/ItemRows'
 import RemovableServiceRow from '@/app/components/RemovableServiceRow'
 import { groupJobItems, partAssignOptions, partsPostOutcome, placeOfAddedPart, removedAfterAddMessage, replayedAddMessage, resolvePartAssign, serviceRemovalConsequence, ASSIGN_GONE_MSG, INVOICED_NEEDS_MANAGER_MSG, LABOR_NEEDS_MANAGER_MSG, LABOR_STAYS_NOTE, WHOLE_JOB, type PartInput, type PartsPostOutcome } from '@/apps/parts/job-items-view'
 import { AddMenu, AddPartDialog, type AddChoice } from './AddToJob'
@@ -43,6 +52,9 @@ type PartForm = null | {
   unconfirmed?: boolean
 }
 const textKey = (title: string) => `text:${title.trim().toLowerCase()}`
+const partsListId = (serviceId: string) => `job-parts-${serviceId}`
+/** Installation Labor, by its catalog role (the existing identifier PartsReview uses) — independent of the line's title. */
+const isInstallationLabor = (s: Pick<ServiceView, 'role'>) => s.role === 'installation'
 type Confirm = null
   | { kind: 'part'; id: string }
   | { kind: 'message'; id: string; text: string }
@@ -89,6 +101,14 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
   // never discards the import's draft, its pending request or its error — same as the always-mounted panel before.
   const [importHost, setImportHost] = useState<HTMLElement | null>(null)
   const [confirm, setConfirm] = useState<Confirm>(null)
+  // Services whose attached-parts list is open (display only; every list starts collapsed).
+  const [openParts, setOpenParts] = useState<ReadonlySet<string>>(() => new Set())
+  const showParts = (serviceId: string) => setOpenParts((cur) => (cur.has(serviceId) ? cur : new Set(cur).add(serviceId)))
+  const toggleParts = (serviceId: string) => setOpenParts((cur) => {
+    const next = new Set(cur)
+    if (!next.delete(serviceId)) next.add(serviceId)
+    return next
+  })
   const [notice, setNotice] = useState<{ text: string; at: string } | null>(null)   // at = service id | 'job'
   const [error, setError] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
@@ -218,11 +238,14 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
       // Read fine, and the part is not on the Job any more (removed since the save was confirmed).
       if (!place) { setError(removedAfterAddMessage(name)); return }
       setFlash(out.partId)
+      if (place.kind === 'service') showParts(place.serviceId)
       if (out.differs) { setError(replayedAddMessage(name, place, true, canEdit)); return }
       setNotice({ text: replayedAddMessage(name, place, false), at: place.kind === 'service' ? place.serviceId : 'job' })
       return
     }
     setPartForm(null); setFlash(out.partId); refocusAdd()
+    // The new part is shown where it landed: open that list if it is a collapsible one (harmless otherwise).
+    if (target.kind === 'service') showParts(target.serviceId)
     setNotice(target.kind === 'job' ? { text: `${f.name} added to this job.`, at: 'job' }
       : { text: `${f.name} added to ${target.title}.`, at: target.kind === 'service' ? target.serviceId : textKey(target.title) })
     onChanged()
@@ -273,8 +296,21 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
         ) : (
           <span className="min-w-0 flex-1 text-white text-[15px] leading-snug break-words min-h-11 flex items-center">{part.description}</span>
         )}
-        <span className="shrink-0 min-h-11 flex items-center tabular-nums text-[15px]">{partPrice(part, { readOnly: !canEdit })}</span>
-        <button type="button" disabled={busy} onClick={() => askRemovePart(part)} aria-label={`Remove ${part.description}`} className={`${LINK} shrink-0 text-red-400`}>Remove</button>
+        {attachedTo && isInstallationLabor(attachedTo) ? (
+          // Nested under Installation Labor: a small muted × right after the price (44px target; same handler, confirmation and permissions).
+          <span className="shrink-0 flex items-center">
+            <span className="min-h-11 flex items-center tabular-nums text-[15px]">{partPrice(part, { readOnly: !canEdit })}</span>
+            <button type="button" disabled={busy} onClick={() => askRemovePart(part)} aria-label={`Remove ${part.description}`}
+              className="-mr-2 flex h-11 w-11 items-center justify-center rounded-lg text-gray-500 hover:text-gray-200 active:opacity-70 disabled:opacity-40 focus-visible:text-gray-200 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-blue-500">
+              <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+            </button>
+          </span>
+        ) : (
+          <>
+            <span className="shrink-0 min-h-11 flex items-center tabular-nums text-[15px]">{partPrice(part, { readOnly: !canEdit })}</span>
+            <button type="button" disabled={busy} onClick={() => askRemovePart(part)} aria-label={`Remove ${part.description}`} className={`${LINK} shrink-0 text-red-400`}>Remove</button>
+          </>
+        )}
       </div>
       {confirm?.kind === 'part' && confirm.id === part.id && (
         <ConfirmBox label={`Confirm removing ${part.description}`}
@@ -315,7 +351,25 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
                       editor, whose Remove item runs the same path with the same warning. Other roles
                       can't remove a service, so they get no remove control at all. */}
                   {(() => {
-                    const name = canEdit ? (
+                    const collapsible = partsVisible && s.parts.length > 0 && isInstallationLabor(s)
+                    const open = openParts.has(s.id)
+                    const name = collapsible ? (
+                      // Chevron + name = one disclosure button for the parts list (display only); the pencil beside it
+                      // opens the item editor, exactly as the name does on every other service.
+                      <span className="min-w-0 flex-1 flex items-center">
+                        <button type="button" data-parts-toggle={s.id} aria-expanded={open} aria-controls={partsListId(s.id)} onClick={() => toggleParts(s.id)}
+                          className="min-w-0 text-left font-semibold text-white text-base leading-snug min-h-11 flex items-center gap-1 rounded-lg active:opacity-70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500">
+                          <span aria-hidden className={`-ml-1 flex shrink-0 transition-transform duration-150 motion-reduce:transition-none ${open ? 'rotate-90' : ''}`}><Chevron /></span>
+                          <span className="min-w-0 break-words">{s.title}</span>
+                        </button>
+                        {canEdit && (
+                          <button type="button" data-edit-service={s.id} onClick={() => p.onOpenService(s.id)} aria-label={`Edit ${s.title}`}
+                            className="relative -mr-2 flex h-11 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 before:absolute before:inset-y-0 before:-inset-x-1.5 before:content-[''] hover:text-white active:opacity-70 focus-visible:text-white focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-blue-500">
+                            <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
+                          </button>
+                        )}
+                      </span>
+                    ) : canEdit ? (
                       <button type="button" onClick={() => p.onOpenService(s.id)} aria-label={`Edit ${s.title}`}
                         className="min-w-0 flex-1 text-left font-semibold text-white text-base leading-snug break-words min-h-11 flex items-center active:opacity-70">
                         {s.title}
@@ -327,7 +381,7 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
                     // (manager, not cancelled) priced per service. A flat Work Total has no per-service price to
                     // type (same as the editor), and everyone else sees the amount as text.
                     const header = canEdit && !flat && p.onSavePrice ? (
-                      <ServicePriceLine s={s} name={name} onSave={p.onSavePrice} />
+                      <ServicePriceLine s={s} name={name} onSave={p.onSavePrice} shiftTabToName={collapsible} />
                     ) : (
                       <div className="flex items-start justify-between gap-3">
                         {name}
@@ -345,7 +399,7 @@ export default function JobItemsPanel(p: JobItemsPanelProps) {
 
                   {/* Attached parts: visibly inside the service (indented, with a connector rail). */}
                   {partsVisible && s.parts.length > 0 && (
-                    <ul aria-label={`Parts for ${s.title}`} className="ml-2 mt-1 border-l-2 border-sky-700/70 pl-3 divide-y divide-gray-800/70">
+                    <ul id={partsListId(s.id)} hidden={isInstallationLabor(s) && !openParts.has(s.id)} aria-label={`Parts for ${s.title}`} className="ml-2 mt-1 border-l-2 border-sky-700/70 pl-3 divide-y divide-gray-800/70">
                       {s.parts.map((part) => partRow(part, s))}
                     </ul>
                   )}
