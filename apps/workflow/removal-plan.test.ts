@@ -175,3 +175,20 @@ describe('sequencing helpers — the atomicity rule in one place', () => {
     expect(shouldSoftCancel({ kind: 'idempotent_qb_done', invoiceNumber: '1' }, undefined)).toBe(true)
   })
 })
+
+describe('dealerScanHasQbLink', () => {
+  it('synced with an invoice number is linked', async () => {
+    const { dealerScanHasQbLink } = await import('./removal-plan')
+    expect(dealerScanHasQbLink('synced', '100995')).toBe(true)
+  })
+  it('needs_review still bills the vehicle, so removal must account for the invoice', async () => {
+    const { dealerScanHasQbLink } = await import('./removal-plan')
+    expect(dealerScanHasQbLink('needs_review', '100995')).toBe(true)
+  })
+  it('queued / error / no invoice number never reached QuickBooks', async () => {
+    const { dealerScanHasQbLink } = await import('./removal-plan')
+    expect(dealerScanHasQbLink('queued', null)).toBe(false)
+    expect(dealerScanHasQbLink('error', '100995')).toBe(false)
+    expect(dealerScanHasQbLink('synced', null)).toBe(false)
+  })
+})

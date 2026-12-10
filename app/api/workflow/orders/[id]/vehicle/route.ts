@@ -14,10 +14,10 @@ import { getDb } from '@/platform/db'
 import { eq } from 'drizzle-orm'
 import { getOrderWithContext, updateVehicleFields, logEvent } from '@/apps/workflow/db'
 import { getEstimateRow, flagQbSyncNeededIfInvoiced } from '@/apps/workflow/estimate-db'
-import { jobEstimates } from '@/apps/workflow/schema'
+import { jobEstimates, serviceOrders } from '@/apps/workflow/schema'
 import { authenticatedActorFromRequest } from '@/apps/auth/employee-guard'
 import { getScanByServiceOrderId, updateScan, logScanEvent } from '@/apps/dealer-checkin/db'
-import { correctedLineDescription, diffVehicle, qbSyncDecision, type VehicleFields } from '@/apps/dealer-checkin/correction'
+import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, stockLineToken, type VehicleFields } from '@/apps/dealer-checkin/correction'
 import { updateDealerLineByDescription } from '@/apps/quickbooks/invoice-write'
 import { getEnvironment } from '@/apps/quickbooks/config'
 
@@ -37,7 +37,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     color: order.vehicle.color,
     stockNumber: scan?.stockNumber ?? null,
     isDealer: !!scan,
-    qbLinked: !!(scan?.qbLineId && scan?.qbInvoiceNumber && scan?.qbSyncStatus === 'synced' && !scan?.qbInvoiceExternal),
+    qbLinked: !!((scan?.qbLineId || stockLineToken(scan?.stockNumber)) && scan?.qbInvoiceNumber && scan?.qbSyncStatus === 'synced' && !scan?.qbInvoiceExternal),
   })
 }
 
@@ -79,10 +79,18 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   let qb: { action: string; ok: boolean; reason?: string; invoiceNumber?: string | null } = { action: 'not_linked', ok: true }
   if (scan) {
     await updateScan(scan.id, { year: newF.year, make: newF.make, model: newF.model, vin: newF.vin, stockNumber: newF.stockNumber })
+    // The Work Board card + Job notes show the stock from the notes text ("Stock: X | …") —
+    // keep it in step with the scan, or the card goes on showing the misread stock.
+    if (diff.changed.includes('stockNumber')) {
+      const nextNotes = replaceStockInNotes(order.notes, newF.stockNumber)
+      if (nextNotes !== null && nextNotes !== order.notes) {
+        await getDb().update(serviceOrders).set({ notes: nextNotes, updatedAt: new Date() }).where(eq(serviceOrders.id, id))
+      }
+    }
     const color = scan.color ?? order.vehicle.color ?? null
     const decision = qbSyncDecision({
       qbLineId: scan.qbLineId, qbInvoiceNumber: scan.qbInvoiceNumber, qbSyncStatus: scan.qbSyncStatus,
-      qbInvoiceExternal: scan.qbInvoiceExternal,
+      qbInvoiceExternal: scan.qbInvoiceExternal, oldStockNumber: oldF.stockNumber,
       oldDescription: correctedLineDescription(oldF, color), newDescription: correctedLineDescription(newF, color),
     })
     if (decision === 'update') {
@@ -91,7 +99,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         await updateScan(scan.id, { qbSyncStatus: 'needs_review', qbSyncError: 'vehicle correction: QuickBooks write not approved' })
         qb = { action: 'needs_review', ok: false, reason: 'not_approved' }
       } else {
-        const res = await updateDealerLineByDescription({ invoiceNumber: scan.qbInvoiceNumber!, lineId: scan.qbLineId!, description: correctedLineDescription(newF, color) })
+        const res = await updateDealerLineByDescription({ invoiceNumber: scan.qbInvoiceNumber!, lineId: scan.qbLineId, stockToken: stockLineToken(oldF.stockNumber), description: correctedLineDescription(newF, color) })
         if (res.ok) {
           await updateScan(scan.id, { qbSyncStatus: 'synced', qbSyncError: null, qbSyncedAt: new Date() })
           qb = { action: 'updated', ok: true, invoiceNumber: res.invoiceNumber ?? scan.qbInvoiceNumber }

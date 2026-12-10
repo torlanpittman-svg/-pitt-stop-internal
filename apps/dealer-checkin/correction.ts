@@ -29,13 +29,34 @@ export function diffVehicle(oldF: VehicleFields, newF: VehicleFields): { changed
   return { changed, old: pick(oldF), new: pick(newF) }
 }
 
+/**
+ * A dealer Job's notes carry the stock as "Stock: <X> | Invoice: … | <Dealer>" — the Work Board
+ * card and the attach flows read it from there. Rewrite ONLY that segment's value so a corrected
+ * stock shows everywhere; every other segment is kept byte-for-byte. Notes without a "Stock:"
+ * segment are returned unchanged (never invent one).
+ */
+export function replaceStockInNotes(notes: string | null | undefined, newStock: string | null | undefined): string | null {
+  if (notes == null) return null
+  const stock = (newStock ?? '').trim() || 'n/a'
+  return notes.replace(/(Stock:\s*)[^|]*?(\s*(?:\||$))/i, (_m, head: string, tail: string) => `${head}${stock}${tail}`)
+}
+
+/** The "#STOCK" token that identifies a dealer line on its invoice (null when there is no stock). */
+export function stockLineToken(stockNumber: string | null | undefined): string | null {
+  const s = (stockNumber ?? '').trim()
+  return s ? `#${s}` : null
+}
+
 export type QbSyncAction = 'update' | 'not_linked' | 'no_change'
 
 /**
  * Decide whether a correction should touch QuickBooks.
  *  - not_linked : no synced dealer invoice line to update (retail Job, queued/unwritten,
- *                 missing qb_line_id / invoice number, or an invoice created by hand in
- *                 QuickBooks — qb_invoice_external) → update Pitt Stop only.
+ *                 no invoice number, no way to identify the line, or an invoice created by
+ *                 hand in QuickBooks — qb_invoice_external) → update Pitt Stop only.
+ *                 The line is identified by qb_line_id when stored; dealer check-in does not
+ *                 store one, so the OLD "#STOCK" token is the identifier otherwise (the writer
+ *                 requires it to match exactly one line).
  *  - no_change  : the QB line description is unchanged (e.g. only VIN edited) → skip QB.
  *  - update     : a synced line exists and its description changed → update that line.
  */
@@ -45,11 +66,14 @@ export function qbSyncDecision(params: {
   qbSyncStatus: string | null | undefined
   /** dealer_scans.qb_invoice_external — a hand-made QB invoice is never rewritten. */
   qbInvoiceExternal?: boolean | null
+  /** The stock BEFORE the edit — identifies the line when no qb_line_id is stored. */
+  oldStockNumber?: string | null
   oldDescription: string
   newDescription: string
 }): QbSyncAction {
   if (params.qbInvoiceExternal) return 'not_linked'
-  const linked = !!params.qbLineId && !!params.qbInvoiceNumber && params.qbSyncStatus === 'synced'
+  const lineIdentifiable = !!params.qbLineId || !!stockLineToken(params.oldStockNumber)
+  const linked = lineIdentifiable && !!params.qbInvoiceNumber && params.qbSyncStatus === 'synced'
   if (!linked) return 'not_linked'
   if (params.oldDescription.trim() === params.newDescription.trim()) return 'no_change'
   return 'update'

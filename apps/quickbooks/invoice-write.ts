@@ -11,6 +11,7 @@
  * the caller; on production they run only after owner approval.
  */
 import { qbApiRequest, queryQBO, qboEscape } from './client'
+import { descriptionMatchesStock } from '@/apps/workflow/removal-plan'
 import { logger } from '@/platform/logger'
 
 const APP = 'quickbooks:invoice-write'
@@ -216,7 +217,10 @@ export interface LineUpdateResult {
 
 /**
  * Correct ONE existing invoice line's Description, identified by exact DocNumber +
- * line Id (never a name/customer search). Changes only that line's Description — not
+ * line Id (never a name/customer search). When no line Id is stored (dealer check-in does
+ * not store one), the line is identified by its "#STOCK" token instead — the same proof a
+ * Work Board removal uses: it must match EXACTLY ONE sales line as a whole token, else
+ * nothing is written. Changes only that line's Description — not
  * its amount, item, or any other line — via read-modify-write with the invoice's
  * SyncToken (409-safe: one retry). Returns a structured result so the caller can flag
  * "QuickBooks sync needs review" rather than ever writing to the wrong invoice. Used
@@ -224,7 +228,9 @@ export interface LineUpdateResult {
  */
 export async function updateDealerLineByDescription(params: {
   invoiceNumber: string
-  lineId:        string
+  lineId?:       string | null
+  /** "#OLDSTOCK" — used only when lineId is absent. */
+  stockToken?:   string | null
   description:   string
 }): Promise<LineUpdateResult> {
   const attempt = async (): Promise<LineUpdateResult> => {
@@ -234,11 +240,22 @@ export async function updateDealerLineByDescription(params: {
     const matches = q.Invoice ?? []
     if (matches.length !== 1) return { ok: false, reason: 'invoice_not_found', error: `${matches.length} invoice(s) for DocNumber ${params.invoiceNumber}` }
     const inv = matches[0]
-    const target = (inv.Line ?? []).find((l) => String(l.Id) === String(params.lineId) && l.DetailType === 'SalesItemLineDetail')
-    if (!target) return { ok: false, reason: 'line_not_found', error: `line ${params.lineId} not found on invoice ${params.invoiceNumber}` }
-    const nextLines = (inv.Line ?? []).map((l) => (String(l.Id) === String(params.lineId) ? { ...l, Description: params.description } : l))
+    const salesLines = (inv.Line ?? []).filter((l) => l.DetailType === 'SalesItemLineDetail')
+    let lineId: string
+    if (params.lineId) {
+      const target = salesLines.find((l) => String(l.Id) === String(params.lineId))
+      if (!target) return { ok: false, reason: 'line_not_found', error: `line ${params.lineId} not found on invoice ${params.invoiceNumber}` }
+      lineId = String(target.Id)
+    } else {
+      const token = (params.stockToken ?? '').trim()
+      if (!token || token === '#') return { ok: false, reason: 'line_not_found', error: `no line id or stock token for invoice ${params.invoiceNumber}` }
+      const hits = salesLines.filter((l) => descriptionMatchesStock(String(l.Description ?? ''), token))
+      if (hits.length !== 1) return { ok: false, reason: 'line_not_found', error: `${token} matched ${hits.length} lines on invoice ${params.invoiceNumber}` }
+      lineId = String(hits[0].Id)
+    }
+    const nextLines = (inv.Line ?? []).map((l) => (String(l.Id) === lineId && l.DetailType === 'SalesItemLineDetail' ? { ...l, Description: params.description } : l))
     const res = await qbApiRequest<{ Invoice: RawInvoice }>({ method: 'POST', path: '/invoice', body: { ...inv, Line: nextLines, sparse: false } })
-    logger.info(APP, 'invoice.line_corrected', { id: res.Invoice.Id, docNumber: res.Invoice.DocNumber, lineId: params.lineId })
+    logger.info(APP, 'invoice.line_corrected', { id: res.Invoice.Id, docNumber: res.Invoice.DocNumber, lineId, by: params.lineId ? 'line_id' : 'stock_token' })
     return { ok: true, invoiceId: String(res.Invoice.Id), invoiceNumber: res.Invoice.DocNumber ?? null }
   }
   try {

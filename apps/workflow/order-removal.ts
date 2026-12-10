@@ -18,7 +18,7 @@ import { jobEstimates, serviceOrderEvents, retailInvoiceMembers } from './schema
 import { getOrderWithContext, removeOrder, logEvent, type OrderWithContext } from './db'
 import { removalEligibility } from './removal'
 import {
-  decideQbRemovalPlan, planBlocksRemoval, planRequiresQbWrite,
+  decideQbRemovalPlan, planBlocksRemoval, planRequiresQbWrite, dealerScanHasQbLink,
   type RemovalLinkage, type QbInvoiceSnapshot, type QbRemovalPlan,
 } from './removal-plan'
 import { getScanByServiceOrderId } from '@/apps/dealer-checkin/db'
@@ -44,7 +44,7 @@ async function resolveLinkageAndSnapshot(order: OrderWithContext): Promise<{ lin
   const db = getDb()
   if (isDealerOrder(order)) {
     const scan = await getScanByServiceOrderId(order.id)
-    const hasQbLink = !!scan && scan.qbSyncStatus === 'synced' && !!scan.qbInvoiceNumber
+    const hasQbLink = !!scan && dealerScanHasQbLink(scan.qbSyncStatus, scan.qbInvoiceNumber)
     const stock = normalizeStock(scan?.stockNumber)
     const link: RemovalLinkage = {
       isDealer: true,

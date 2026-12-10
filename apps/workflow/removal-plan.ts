@@ -68,6 +68,16 @@ export function descriptionMatchesStock(description: string, stockToken: string)
 }
 
 /**
+ * Is this dealer scan tied to a QuickBooks invoice that a removal must account for?
+ * 'needs_review' counts: it means a vehicle correction could not update the invoice line, so the
+ * invoice still exists and still bills this vehicle. Treating it as unlinked would soft-cancel the
+ * Job and silently leave the charge; linked, the removal either proves the line or fails closed.
+ */
+export function dealerScanHasQbLink(qbSyncStatus: string | null | undefined, qbInvoiceNumber: string | null | undefined): boolean {
+  return !!qbInvoiceNumber && (qbSyncStatus === 'synced' || qbSyncStatus === 'needs_review')
+}
+
+/**
  * Decide the QuickBooks action for a removal. Pure. Order of checks is deliberate:
  *   0. linked to a hand-made QB invoice   → external_invoice (soft-cancel only; QB never touched)
  *   1. no link at all                     → no_qb

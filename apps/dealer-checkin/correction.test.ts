@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { correctedLineDescription, diffVehicle, qbSyncDecision } from './correction'
+import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, stockLineToken } from './correction'
 
 describe('correctedLineDescription', () => {
   it('builds YEAR MAKE MODEL COLOR #STOCK (the corrected GMC 1500 example)', () => {
@@ -39,6 +39,48 @@ describe('qbSyncDecision', () => {
     expect(qbSyncDecision({ qbLineId: null, qbInvoiceNumber: null, qbSyncStatus: null, oldDescription: 'a', newDescription: 'b' })).toBe('not_linked')
     expect(qbSyncDecision({ ...base, qbSyncStatus: 'queued', oldDescription: 'a', newDescription: 'b' })).toBe('not_linked')
     expect(qbSyncDecision({ ...base, qbLineId: null, oldDescription: 'a', newDescription: 'b' })).toBe('not_linked')
+  })
+})
+
+describe('qbSyncDecision — no stored line id (dealer check-in never stores one)', () => {
+  const base = { qbLineId: null, qbInvoiceNumber: '100995', qbSyncStatus: 'synced', oldDescription: '2020 Subaru Outback #W129792', newDescription: '2020 Subaru Outback #K129792' }
+  it('update when the old stock can identify the line', () => {
+    expect(qbSyncDecision({ ...base, oldStockNumber: 'W129792' })).toBe('update')
+  })
+  it('not_linked when there is neither a line id nor an old stock', () => {
+    expect(qbSyncDecision({ ...base, oldStockNumber: null })).toBe('not_linked')
+    expect(qbSyncDecision({ ...base, oldStockNumber: '  ' })).toBe('not_linked')
+  })
+  it('still never touches a hand-made invoice or an unsynced scan', () => {
+    expect(qbSyncDecision({ ...base, oldStockNumber: 'W129792', qbInvoiceExternal: true })).toBe('not_linked')
+    expect(qbSyncDecision({ ...base, oldStockNumber: 'W129792', qbSyncStatus: 'queued' })).toBe('not_linked')
+  })
+})
+
+describe('replaceStockInNotes — the Work Board card reads the stock from the notes', () => {
+  it('rewrites only the Stock segment', () => {
+    expect(replaceStockInNotes('Stock: W129792 | Invoice: 100995 | Sterling Kia', 'K129792'))
+      .toBe('Stock: K129792 | Invoice: 100995 | Sterling Kia')
+  })
+  it('keeps appended notes and handles a stock-only note', () => {
+    expect(replaceStockInNotes('Stock: W1 | Invoice: 5 | Kia | customer waiting', 'K1')).toBe('Stock: K1 | Invoice: 5 | Kia | customer waiting')
+    expect(replaceStockInNotes('Stock: W1', 'K1')).toBe('Stock: K1')
+    expect(replaceStockInNotes('Stock: n/a | Invoice: queued | Kia', 'K1')).toBe('Stock: K1 | Invoice: queued | Kia')
+  })
+  it('a cleared stock reads n/a, as check-in writes it', () => {
+    expect(replaceStockInNotes('Stock: W1 | Invoice: 5 | Kia', null)).toBe('Stock: n/a | Invoice: 5 | Kia')
+  })
+  it('never invents a Stock segment', () => {
+    expect(replaceStockInNotes('customer waiting', 'K1')).toBe('customer waiting')
+    expect(replaceStockInNotes(null, 'K1')).toBeNull()
+  })
+})
+
+describe('stockLineToken', () => {
+  it('is #STOCK, or null without a stock', () => {
+    expect(stockLineToken(' W129792 ')).toBe('#W129792')
+    expect(stockLineToken('')).toBeNull()
+    expect(stockLineToken(null)).toBeNull()
   })
 })
 
