@@ -6,19 +6,22 @@
  *   - for a dealer Job with a synced invoice, updates ONLY that line's description on
  *     the existing QuickBooks invoice (exact DocNumber + line Id), never a new invoice,
  *   - records old→new + actor + timestamp + QB outcome in the audit trail.
+ *   - for a retail Job with an invoice, corrects the vehicle in the invoice's memo through the
+ *     one retail Sync (details-only: never when a charge would change),
  * If QB can't be confidently updated, Pitt Stop is corrected locally and the scan is
- * flagged "needs_review" — it never writes to the wrong invoice.
+ * flagged "needs_review" (retail: "QuickBooks sync needed") — it never writes to the wrong invoice.
  */
 import { NextResponse } from 'next/server'
 import { getDb } from '@/platform/db'
 import { eq } from 'drizzle-orm'
 import { getOrderWithContext, updateVehicleFields, logEvent } from '@/apps/workflow/db'
-import { getEstimateRow, flagQbSyncNeededIfInvoiced } from '@/apps/workflow/estimate-db'
-import { jobEstimates, serviceOrders } from '@/apps/workflow/schema'
+import { serviceOrders } from '@/apps/workflow/schema'
+import { getEstimateRow } from '@/apps/workflow/estimate-db'
 import { authenticatedActorFromRequest } from '@/apps/auth/employee-guard'
 import { getScanByServiceOrderId, updateScan, logScanEvent } from '@/apps/dealer-checkin/db'
 import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, resolveColorEdit, stockLineToken, type VehicleFields } from '@/apps/dealer-checkin/correction'
 import { updateDealerLineByDescription } from '@/apps/quickbooks/invoice-write'
+import { correctRetailInvoiceVehicle } from '@/apps/quickbooks/retail-vehicle-correction'
 import { getEnvironment } from '@/apps/quickbooks/config'
 
 export const runtime = 'nodejs'
@@ -32,11 +35,13 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const order = await getOrderWithContext(id)
   if (!order) return NextResponse.json({ error: 'Job not found' }, { status: 404 })
   const scan = await getScanByServiceOrderId(id)
+  const retailInvoiced = !scan && !!(await getEstimateRow(id))?.qbInvoiceId
   return NextResponse.json({
     year: order.vehicle.year, make: order.vehicle.make, model: order.vehicle.model, vin: order.vehicle.vin,
     color: scan?.color ?? order.vehicle.color,   // dealer: the color the invoice line was written with
     stockNumber: scan?.stockNumber ?? null,
     isDealer: !!scan,
+    retailInvoiced,
     qbLinked: !!((scan?.qbLineId || stockLineToken(scan?.stockNumber)) && scan?.qbInvoiceNumber && scan?.qbSyncStatus === 'synced' && !scan?.qbInvoiceExternal),
   })
 }
@@ -78,7 +83,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   })
 
   // 2) Dealer scan (if any) + 3) QuickBooks line, using exact identifiers only.
-  let qb: { action: string; ok: boolean; reason?: string; invoiceNumber?: string | null } = { action: 'not_linked', ok: true }
+  let qb: { action: string; ok: boolean; reason?: string; invoiceNumber?: string | null; resendRecommended?: boolean } = { action: 'not_linked', ok: true }
   if (scan) {
     await updateScan(scan.id, { year: newF.year, make: newF.make, model: newF.model, vin: newF.vin, stockNumber: newF.stockNumber, ...(colorChanged ? { color: colorEdit.newColor } : {}) })
     // The Work Board card + Job notes show the stock from the notes text ("Stock: X | …") —
@@ -115,18 +120,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     // Dealer-scan audit (old/new/actor + QB outcome).
     await logScanEvent({ scanId: scan.id, eventType: 'corrected', actor: actor.name, oldValue: { ...diff.old, ...(colorChanged ? { color: colorEdit.oldColor } : {}) }, newValue: { ...diff.new, ...(colorChanged ? { color: colorEdit.newColor } : {}) }, note: `vehicle correction · qb=${qb.action}` })
   } else {
-    // Retail Job: if a retail QuickBooks invoice already exists, the vehicle (which lives in
-    // the invoice CustomerMemo) is now stale. Retail QB update isn't built yet — flag
-    // "QuickBooks sync needed" (surfaced in the Invoice Draft) rather than silently diverge.
-    // Only a QB-payload field (Y/M/M/VIN) makes the invoice stale — a color-only change does
-    // NOT (color is not in the CustomerMemo), so it must not flag retail sync-needed.
-    const est = await getEstimateRow(id)
-    if (est?.qbInvoiceId && diff.changed.length > 0) {
-      await getDb().update(jobEstimates).set({ qbSyncError: 'QuickBooks sync needed — vehicle changed after invoice was created.', updatedAt: new Date() }).where(eq(jobEstimates.id, est.id))
-      qb = { action: 'retail_sync_needed', ok: true, invoiceNumber: est.qbInvoiceNumber }
-    } else if (est?.qbStatus === 'linked' && diff.changed.length > 0 && await flagQbSyncNeededIfInvoiced(id, 'the vehicle changed')) {
-      // On a shared invoice (applied): its vehicle header/memo is now stale on the anchor's invoice.
-      qb = { action: 'retail_sync_needed', ok: true, invoiceNumber: null }
+    // Retail Job: the vehicle (Y/M/M/VIN) is in the invoice's customer-facing memo. Correct the
+    // linked invoice through the one retail Sync, details-only — it writes only when the charges
+    // in QuickBooks already match this Job; otherwise the Job is flagged "QuickBooks sync needed"
+    // (Invoice Draft). A color-only change does NOT touch or flag the invoice (color isn't on it).
+    if (diff.changed.length > 0) {
+      const writeApproved = getEnvironment() !== 'production' || req.headers.get('x-qb-write-approved') === 'true'
+      qb = await correctRetailInvoiceVehicle({ orderId: id, actor: actor.name, writeApproved })
     }
   }
 

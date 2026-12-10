@@ -371,7 +371,7 @@ function VehicleEditModal({ orderId, onClose, onSaved }: {
   onSaved: (message: string) => void
 }) {
   const [form, setForm] = useState({ year: '', make: '', model: '', color: '', vin: '', stockNumber: '' })
-  const [ctx, setCtx] = useState({ isDealer: false, qbLinked: false })
+  const [ctx, setCtx] = useState({ isDealer: false, qbLinked: false, retailInvoiced: false })
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -424,7 +424,7 @@ function VehicleEditModal({ orderId, onClose, onSaved }: {
       .then((r) => r.json())
       .then((d) => {
         setForm({ year: d.year ?? '', make: d.make ?? '', model: d.model ?? '', color: d.color ?? '', vin: d.vin ?? '', stockNumber: d.stockNumber ?? '' })
-        setCtx({ isDealer: !!d.isDealer, qbLinked: !!d.qbLinked })
+        setCtx({ isDealer: !!d.isDealer, qbLinked: !!d.qbLinked, retailInvoiced: !!d.retailInvoiced })
       })
       .catch(() => setErr('Could not load vehicle info.'))
       .finally(() => setLoading(false))
@@ -440,9 +440,9 @@ function VehicleEditModal({ orderId, onClose, onSaved }: {
       })
       const d = await res.json()
       if (!res.ok || !d.ok) { setErr(d.error ?? 'Could not save the correction.'); return }
-      const msg = d.qb?.action === 'updated' ? 'Vehicle updated · QuickBooks invoice corrected'
+      const msg = d.qb?.action === 'updated' ? `Vehicle updated · QuickBooks invoice corrected${d.qb?.resendRecommended ? ' · resend recommended' : ''}`
         : d.qb?.action === 'needs_review' ? 'Vehicle updated · QuickBooks sync needs review'
-        : d.qb?.action === 'retail_sync_needed' ? 'Vehicle updated · QuickBooks sync needed'
+        : d.qb?.action === 'retail_sync_needed' ? (d.qb?.reason === 'paid' ? 'Vehicle updated · invoice has a payment — correct it in QuickBooks' : 'Vehicle updated · QuickBooks sync needed')
         : (d.changed?.length ? 'Vehicle updated' : 'No changes made')
       onSaved(msg)
     } catch { setErr('Network error — try again.') } finally { setBusy(false) }
@@ -505,6 +505,7 @@ function VehicleEditModal({ orderId, onClose, onSaved }: {
 
             {ctx.isDealer && <VehField label="Stock / tag number" value={form.stockNumber} onChange={(v) => setForm((f) => ({ ...f, stockNumber: v }))} upper />}
             {ctx.qbLinked && <p className="text-gray-500 text-xs">This Job has a QuickBooks invoice — saving will also correct the invoice line description.</p>}
+            {ctx.retailInvoiced && <p className="text-gray-500 text-xs">This Job has a QuickBooks invoice — saving a year, make, model or VIN change also corrects the vehicle shown on it. Nothing is emailed.</p>}
             {err && <p className="text-amber-400 text-sm">{err}</p>}
             <button onClick={save} disabled={busy}
               className="w-full h-14 rounded-2xl bg-green-600 active:bg-green-700 text-white text-lg font-bold disabled:opacity-40">

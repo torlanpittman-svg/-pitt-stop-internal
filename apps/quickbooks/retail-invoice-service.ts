@@ -684,7 +684,7 @@ export async function sendRetailQBInvoice(params: { orderId: string; actor: stri
 export type SyncBlock =
   | 'no_invoice' | 'dealer' | 'not_priced' | 'invoice_missing' | 'identity_mismatch'
   | 'customer_mismatch' | 'confirm_required' | 'syncing' | 'total_mismatch' | 'sync_failed' | 'estimate_review' | 'paid' | 'pricing'
-  | 'stale' | 'lines_changed' | 'shared_pending' | SharedMemberBlock
+  | 'stale' | 'lines_changed' | 'shared_pending' | 'charges_differ' | SharedMemberBlock
 export interface RetailSyncResolution {
   ok: boolean
   block?: SyncBlock
@@ -711,6 +711,10 @@ class NeedsReviewError extends Error {
 /** The invoice changed in QuickBooks after the manager reviewed it — nothing written; review again. */
 class StaleReviewError extends Error {
   constructor() { super('The invoice changed in QuickBooks after you reviewed it. Nothing was updated — review it again.'); this.name = 'StaleReviewError' }
+}
+/** A details-only update was asked for, but the invoice's charges differ from the Job's — nothing written. */
+class ChargesDifferError extends Error {
+  constructor() { super('The invoice’s charges differ from this Job’s current charges. Nothing was updated — review and sync it from the Invoice Draft.'); this.name = 'ChargesDifferError' }
 }
 
 /**
@@ -757,6 +761,12 @@ export async function syncRetailQBInvoice(params: {
   applyPending?: boolean
   /** Shared invoice: the QuickBooks SyncToken the manager reviewed — refuse if the invoice changed since. */
   expectedSyncToken?: string | null
+  /**
+   * Details-only update (a vehicle correction): write ONLY when the charge lines already in QuickBooks are
+   * exactly the lines this Job would write — so nothing but the vehicle memo / bill-to email can change and
+   * no unreviewed price or service edit rides along. Otherwise refuse with 'charges_differ', nothing written.
+   */
+  detailsOnly?: boolean
 }): Promise<RetailSyncResolution> {
   const { orderId, actor } = params
   const db = getDb()
@@ -863,6 +873,7 @@ export async function syncRetailQBInvoice(params: {
       // The manager reviewed a specific version of the invoice — never write over a newer one.
       if (params.expectedSyncToken != null && String(raw.SyncToken) !== String(params.expectedSyncToken)) throw new StaleReviewError()
       const liveFp = linesFingerprint(linesFromRawInvoice(raw.Line))
+      if (params.detailsOnly && liveFp !== targetLinesFp) throw new ChargesDifferError()
       // Shared invoice: QuickBooks must still hold exactly the lines Pitt Stop last wrote/verified (or this very
       // target, when an earlier ambiguous write landed) — never overwrite lines someone added in QuickBooks.
       if (shared && liveFp !== estL.qbLinesFingerprint && liveFp !== targetLinesFp && liveFp !== legacyLinesFp) throw new NeedsReviewError('lines_changed', 'The invoice was changed in QuickBooks since Pitt Stop last updated it — review it in QuickBooks before updating')
@@ -940,6 +951,12 @@ export async function syncRetailQBInvoice(params: {
       const block: SyncBlock = err instanceof StaleReviewError ? 'stale' : err.block
       await logEvent({ serviceOrderId: orderId, eventType: 'shared_invoice_update_refused', employeeName: actor, note: `${block}: ${err.message}` }).catch(() => {})
       return { ok: false, block, error: err.message, invoiceId: est0.qbInvoiceId, invoiceNumber: est0.qbInvoiceNumber, memberOrderId: err instanceof SharedMemberError ? err.orderId : undefined }
+    }
+    // Details-only refusal: pre-write and not a problem with the invoice — release the lock to the prior status
+    // and leave no error behind (the caller flags "sync needed").
+    if (err instanceof ChargesDifferError) {
+      await db.update(jobEstimates).set({ qbStatus: est0.qbStatus, updatedAt: new Date() }).where(eq(jobEstimates.id, est0.id))
+      return { ok: false, block: 'charges_differ', error: err.message, invoiceId: est0.qbInvoiceId, invoiceNumber: est0.qbInvoiceNumber }
     }
     if (err instanceof NeedsReviewError) {
       // Same rule: preserve an existing 'error' status (a prior ambiguous write may have landed charges) rather
