@@ -14,8 +14,7 @@ export interface VehicleFields {
   stockNumber?: string | null
 }
 
-/** The corrected QB line description ("YEAR MAKE MODEL COLOR #STOCK"); color is kept
- *  from the existing scan since it is not part of the edit form. */
+/** The QB line description ("YEAR MAKE MODEL COLOR #STOCK") for a set of vehicle fields + color. */
 export function correctedLineDescription(f: VehicleFields, color: string | null | undefined): string {
   return formatLineDescription({ year: f.year, make: f.make, model: f.model, color: color ?? null, stockNumber: f.stockNumber })
 }
@@ -45,6 +44,23 @@ export function replaceStockInNotes(notes: string | null | undefined, newStock: 
 export function stockLineToken(stockNumber: string | null | undefined): string | null {
   const s = (stockNumber ?? '').trim()
   return s ? `#${s}` : null
+}
+
+/**
+ * Resolve a color edit. `submitted` is the form's color (undefined = the client did not send
+ * one → leave color alone). The color on file is the scan's for a dealer Job (it is what the
+ * invoice line was written with), else the vehicle's. Blank clears it.
+ */
+export function resolveColorEdit(params: {
+  submitted: unknown
+  scanColor?: string | null
+  vehicleColor?: string | null
+}): { oldColor: string | null; newColor: string | null; changed: boolean } {
+  const norm = (v: unknown): string | null => { const s = (v == null ? '' : String(v)).trim(); return s || null }
+  const oldColor = norm(params.scanColor) ?? norm(params.vehicleColor)
+  if (params.submitted === undefined) return { oldColor, newColor: oldColor, changed: false }
+  const newColor = norm(params.submitted)
+  return { oldColor, newColor, changed: newColor !== oldColor }
 }
 
 export type QbSyncAction = 'update' | 'not_linked' | 'no_change'

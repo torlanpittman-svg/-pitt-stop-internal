@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, stockLineToken } from './correction'
+import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, resolveColorEdit, stockLineToken } from './correction'
 
 describe('correctedLineDescription', () => {
   it('builds YEAR MAKE MODEL COLOR #STOCK (the corrected GMC 1500 example)', () => {
@@ -95,5 +95,29 @@ describe('qbSyncDecision — hand-made QuickBooks invoice (qb_invoice_external)'
     const base = { qbLineId: '1', qbInvoiceNumber: '100931', qbSyncStatus: 'synced', oldDescription: 'a #K1', newDescription: 'b #K1' }
     expect(qbSyncDecision({ ...base, qbInvoiceExternal: false })).toBe('update')
     expect(qbSyncDecision(base)).toBe('update')
+  })
+})
+
+describe('resolveColorEdit', () => {
+  it('a dealer color fix changes the invoice line description', () => {
+    const c = resolveColorEdit({ submitted: 'White', scanColor: 'Other', vehicleColor: 'Other' })
+    expect(c).toEqual({ oldColor: 'Other', newColor: 'White', changed: true })
+    const f = { year: '2020', make: 'Subaru', model: 'Outback', stockNumber: 'K129792' }
+    expect(correctedLineDescription(f, c.oldColor)).toBe('2020 Subaru Outback Other #K129792')
+    expect(correctedLineDescription(f, c.newColor)).toBe('2020 Subaru Outback White #K129792')
+    expect(qbSyncDecision({ qbLineId: null, qbInvoiceNumber: '100974', qbSyncStatus: 'synced', oldStockNumber: 'K129792',
+      oldDescription: correctedLineDescription(f, c.oldColor), newDescription: correctedLineDescription(f, c.newColor) })).toBe('update')
+  })
+  it('the scan color is the one on file for a dealer Job; the vehicle color otherwise', () => {
+    expect(resolveColorEdit({ submitted: 'Red', scanColor: 'Red', vehicleColor: 'Blue' }).changed).toBe(false)
+    expect(resolveColorEdit({ submitted: 'Red', scanColor: null, vehicleColor: 'Blue' })).toEqual({ oldColor: 'Blue', newColor: 'Red', changed: true })
+  })
+  it('no color submitted → color is left alone', () => {
+    expect(resolveColorEdit({ submitted: undefined, scanColor: 'Red' })).toEqual({ oldColor: 'Red', newColor: 'Red', changed: false })
+  })
+  it('blank clears it; whitespace and same value are not a change', () => {
+    expect(resolveColorEdit({ submitted: '  ', scanColor: 'Red' })).toEqual({ oldColor: 'Red', newColor: null, changed: true })
+    expect(resolveColorEdit({ submitted: ' Red ', scanColor: 'Red' }).changed).toBe(false)
+    expect(resolveColorEdit({ submitted: '', scanColor: null, vehicleColor: null }).changed).toBe(false)
   })
 })

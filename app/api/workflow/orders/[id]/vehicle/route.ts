@@ -17,7 +17,7 @@ import { getEstimateRow, flagQbSyncNeededIfInvoiced } from '@/apps/workflow/esti
 import { jobEstimates, serviceOrders } from '@/apps/workflow/schema'
 import { authenticatedActorFromRequest } from '@/apps/auth/employee-guard'
 import { getScanByServiceOrderId, updateScan, logScanEvent } from '@/apps/dealer-checkin/db'
-import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, stockLineToken, type VehicleFields } from '@/apps/dealer-checkin/correction'
+import { correctedLineDescription, diffVehicle, qbSyncDecision, replaceStockInNotes, resolveColorEdit, stockLineToken, type VehicleFields } from '@/apps/dealer-checkin/correction'
 import { updateDealerLineByDescription } from '@/apps/quickbooks/invoice-write'
 import { getEnvironment } from '@/apps/quickbooks/config'
 
@@ -34,7 +34,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const scan = await getScanByServiceOrderId(id)
   return NextResponse.json({
     year: order.vehicle.year, make: order.vehicle.make, model: order.vehicle.model, vin: order.vehicle.vin,
-    color: order.vehicle.color,
+    color: scan?.color ?? order.vehicle.color,   // dealer: the color the invoice line was written with
     stockNumber: scan?.stockNumber ?? null,
     isDealer: !!scan,
     qbLinked: !!((scan?.qbLineId || stockLineToken(scan?.stockNumber)) && scan?.qbInvoiceNumber && scan?.qbSyncStatus === 'synced' && !scan?.qbInvoiceExternal),
@@ -59,26 +59,28 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     stockNumber: scan ? clean(body.stockNumber) : null,   // stock only applies to dealer Jobs
   }
 
-  // Color is a RETAIL-only editable field (dealer color comes from the tag/scan and is left
-  // untouched here). It is NOT part of VehicleFields/diffVehicle because it is not in the QB
-  // CustomerMemo/line payload — so a color change must never flag QuickBooks sync-needed.
-  const colorChanged = !scan && (body as { color?: string }).color !== undefined && clean((body as { color?: string }).color) !== (order.vehicle.color ?? null)
+  // Color is editable on every Job. It is NOT part of VehicleFields/diffVehicle: on a RETAIL
+  // Job it is not in the QB CustomerMemo, so a color change must never flag QuickBooks
+  // sync-needed. On a DEALER Job it IS in the invoice line ("YEAR MAKE MODEL COLOR #STOCK"),
+  // so it flows through the line description below and corrects that one line.
+  const colorEdit = resolveColorEdit({ submitted: (body as { color?: unknown }).color, scanColor: scan?.color, vehicleColor: order.vehicle.color })
+  const colorChanged = colorEdit.changed
   const diff = diffVehicle(oldF, newF)
   if (diff.changed.length === 0 && !colorChanged) {
     return NextResponse.json({ ok: true, order, qb: { action: 'no_change' }, changed: [] })
   }
 
-  // 1) Canonical vehicle — instantly updates the Work Board card + Job detail. Retail color is
-  // applied in the same in-place update; dealer Jobs never get a color write from this modal.
+  // 1) Canonical vehicle — instantly updates the Work Board card + Job detail. A changed color
+  // is applied in the same in-place update.
   await updateVehicleFields(order.vehicle.id, {
     year: newF.year, make: newF.make, model: newF.model, vin: newF.vin,
-    ...(colorChanged ? { color: clean((body as { color?: string }).color) } : {}),
+    ...(colorChanged ? { color: colorEdit.newColor } : {}),
   })
 
   // 2) Dealer scan (if any) + 3) QuickBooks line, using exact identifiers only.
   let qb: { action: string; ok: boolean; reason?: string; invoiceNumber?: string | null } = { action: 'not_linked', ok: true }
   if (scan) {
-    await updateScan(scan.id, { year: newF.year, make: newF.make, model: newF.model, vin: newF.vin, stockNumber: newF.stockNumber })
+    await updateScan(scan.id, { year: newF.year, make: newF.make, model: newF.model, vin: newF.vin, stockNumber: newF.stockNumber, ...(colorChanged ? { color: colorEdit.newColor } : {}) })
     // The Work Board card + Job notes show the stock from the notes text ("Stock: X | …") —
     // keep it in step with the scan, or the card goes on showing the misread stock.
     if (diff.changed.includes('stockNumber')) {
@@ -87,11 +89,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         await getDb().update(serviceOrders).set({ notes: nextNotes, updatedAt: new Date() }).where(eq(serviceOrders.id, id))
       }
     }
-    const color = scan.color ?? order.vehicle.color ?? null
     const decision = qbSyncDecision({
       qbLineId: scan.qbLineId, qbInvoiceNumber: scan.qbInvoiceNumber, qbSyncStatus: scan.qbSyncStatus,
       qbInvoiceExternal: scan.qbInvoiceExternal, oldStockNumber: oldF.stockNumber,
-      oldDescription: correctedLineDescription(oldF, color), newDescription: correctedLineDescription(newF, color),
+      oldDescription: correctedLineDescription(oldF, colorEdit.oldColor), newDescription: correctedLineDescription(newF, colorEdit.newColor),
     })
     if (decision === 'update') {
       const needsApproval = getEnvironment() === 'production' && req.headers.get('x-qb-write-approved') !== 'true'
@@ -99,7 +100,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         await updateScan(scan.id, { qbSyncStatus: 'needs_review', qbSyncError: 'vehicle correction: QuickBooks write not approved' })
         qb = { action: 'needs_review', ok: false, reason: 'not_approved' }
       } else {
-        const res = await updateDealerLineByDescription({ invoiceNumber: scan.qbInvoiceNumber!, lineId: scan.qbLineId, stockToken: stockLineToken(oldF.stockNumber), description: correctedLineDescription(newF, color) })
+        const res = await updateDealerLineByDescription({ invoiceNumber: scan.qbInvoiceNumber!, lineId: scan.qbLineId, stockToken: stockLineToken(oldF.stockNumber), description: correctedLineDescription(newF, colorEdit.newColor) })
         if (res.ok) {
           await updateScan(scan.id, { qbSyncStatus: 'synced', qbSyncError: null, qbSyncedAt: new Date() })
           qb = { action: 'updated', ok: true, invoiceNumber: res.invoiceNumber ?? scan.qbInvoiceNumber }
@@ -112,7 +113,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       qb = { action: decision, ok: true }   // 'not_linked' or 'no_change'
     }
     // Dealer-scan audit (old/new/actor + QB outcome).
-    await logScanEvent({ scanId: scan.id, eventType: 'corrected', actor: actor.name, oldValue: diff.old, newValue: diff.new, note: `vehicle correction · qb=${qb.action}` })
+    await logScanEvent({ scanId: scan.id, eventType: 'corrected', actor: actor.name, oldValue: { ...diff.old, ...(colorChanged ? { color: colorEdit.oldColor } : {}) }, newValue: { ...diff.new, ...(colorChanged ? { color: colorEdit.newColor } : {}) }, note: `vehicle correction · qb=${qb.action}` })
   } else {
     // Retail Job: if a retail QuickBooks invoice already exists, the vehicle (which lives in
     // the invoice CustomerMemo) is now stale. Retail QB update isn't built yet — flag
@@ -130,9 +131,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   }
 
   // 4) Job audit event — never hard-deletes history. Color is tracked separately from the
-  // dealer diff (it is retail-only + not in the QB payload).
+  // vehicle diff (see above).
   const changedAll = [...diff.changed, ...(colorChanged ? ['color'] : [])]
-  const colorNote = colorChanged ? { color: { old: order.vehicle.color ?? null, new: clean((body as { color?: string }).color) } } : {}
+  const colorNote = colorChanged ? { color: { old: colorEdit.oldColor, new: colorEdit.newColor } } : {}
   await logEvent({ serviceOrderId: id, eventType: 'vehicle_corrected', employeeName: actor.name, note: JSON.stringify({ changed: changedAll, old: diff.old, new: diff.new, ...colorNote, qb: qb.action }) })
 
   const updated = await getOrderWithContext(id)

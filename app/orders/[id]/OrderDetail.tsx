@@ -462,10 +462,9 @@ function VehicleEditModal({ orderId, onClose, onSaved }: {
             <VehField label="Year" value={form.year} onChange={(v) => setForm((f) => ({ ...f, year: v }))} numeric />
             <VehField label="Make" value={form.make} onChange={(v) => setForm((f) => ({ ...f, make: v }))} />
             <VehField label="Model" value={form.model} onChange={(v) => setForm((f) => ({ ...f, model: v }))} />
-            {/* Color — RETAIL only (optional; helps tell apart same Y/M/M vehicles). VIN decode
-                never fills/overwrites it — the manager enters it manually. Dealer color comes
-                from the tag/scan and is not editable here. */}
-            {!ctx.isDealer && <VehField label="Color" value={form.color} onChange={(v) => setForm((f) => ({ ...f, color: v }))} />}
+            {/* Color — optional; VIN decode never fills/overwrites it. On a dealer Job it is part
+                of the invoice line, so saving a change corrects that line too. */}
+            <VehField label="Color" value={form.color} onChange={(v) => setForm((f) => ({ ...f, color: v }))} />
             <div>
               <VehField label="VIN" value={form.vin} onChange={onVinChange} upper
                 action={<PhotoInput immediate cameraOnly compact cameraLabel="Scan VIN" onCapture={(f) => { void onVinPhoto(f) }} busy={scanning || busy} />} />
