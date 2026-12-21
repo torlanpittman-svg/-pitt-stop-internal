@@ -64,7 +64,7 @@ export const dealerScans = pgTable(
     imageReviewedAt: timestamp('image_reviewed_at', { withTimezone: true }),
     imageDeletedAt:  timestamp('image_deleted_at', { withTimezone: true }),
 
-    // Outcome: pending | approved | duplicate_skipped | error
+    // Outcome: pending | checking | approved | duplicate_skipped | attachment | removed | error
     status:     varchar('status', { length: 30 }).notNull().default('pending'),
     approvedAt: timestamp('approved_at', { withTimezone: true }),
     approvedBy: varchar('approved_by', { length: 200 }),
@@ -73,7 +73,7 @@ export const dealerScans = pgTable(
     invoiceBatchId:  uuid('invoice_batch_id'),
     qbLineId:        varchar('qb_line_id', { length: 100 }),
     qbInvoiceNumber: varchar('qb_invoice_number', { length: 100 }),
-    qbSyncStatus:    varchar('qb_sync_status', { length: 30 }), // synced | queued | error
+    qbSyncStatus:    varchar('qb_sync_status', { length: 30 }), // synced | queued | syncing | writing | needs_review | no_charge | removed | error
     qbSyncError:     text('qb_sync_error'),
     qbSyncedAt:      timestamp('qb_synced_at', { withTimezone: true }),
     /** The invoice was created by hand in QuickBooks (not by the app): never append to it,

@@ -37,6 +37,10 @@ describe('parseStockFromNotes (manual / board entry)', () => {
   it('handles the normal check-in note format', () => {
     expect(parseStockFromNotes('Stock: K1234 | Invoice: 1077 | Sterling Kia')).toBe('K1234')
   })
+  it('reads the full stock even when a tag was entered with spaces', () => {
+    expect(parseStockFromNotes('Stock: AB 00123 | Dealer')).toBe('AB 00123')
+    expect(parseStockFromNotes('Stock: #AB00123 | Dealer')).toBe('AB00123')
+  })
   it('returns null when absent or a placeholder', () => {
     expect(parseStockFromNotes('Quick Entry · Parri Clayton · Mini Detail')).toBeNull()
     expect(parseStockFromNotes('Stock: n/a | Sterling Subaru')).toBeNull()
@@ -85,6 +89,9 @@ describe('findStockLineInvoice (recovery + duplicate detection)', () => {
   it('returns null when the stock is not on any invoice (safe to write)', () => {
     expect(findStockLineInvoice('U999999', invoices)).toBeNull()
   })
+  it('never recovers another stock that only starts with the same letters and digits', () => {
+    expect(findStockLineInvoice('K111', invoices)).toBeNull()
+  })
   it('returns null for a missing stock', () => {
     expect(findStockLineInvoice(null, invoices)).toBeNull()
   })
@@ -100,6 +107,14 @@ describe('mapInvoiceStatus', () => {
   it('queued and failed map to retryable states', () => {
     expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'queued' })).toBe('queued')
     expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'error' })).toBe('failed')
+  })
+  it('does not offer billing for a no-charge redo', () => {
+    expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'no_charge' })).toBe('no_charge')
+  })
+  it('shows ambiguous writes for review and keeps active retries visible', () => {
+    expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'needs_review' })).toBe('needs_review')
+    expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'writing' })).toBe('needs_review')
+    expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: 'syncing' })).toBe('queued')
   })
   it('pending otherwise', () => {
     expect(mapInvoiceStatus({ qbInvoiceNumber: null, qbSyncStatus: null })).toBe('pending')

@@ -95,6 +95,110 @@ export function normalizeStock(stock: string | null | undefined): string {
   return (stock ?? '').trim().toUpperCase()
 }
 
+// ── Repeat-stock identity ────────────────────────────────────────────────────
+// A FULL stock number billed before — at any dealership, at any age — needs manager approval
+// before it is billed again. These rules define "the same stock number" in one place for the
+// database check, the QuickBooks line check and the cross-server claim.
+
+/** Dash characters treated as separators inside a stock number (ASCII hyphen + U+2010…U+2015). */
+const STOCK_DASHES = '\u2010-\u2015-'
+
+/**
+ * Postgres bracket expression equivalent to canonicalStockKey's strip set, for
+ * `regexp_replace(upper(stock_number), <this>, '', 'g')`. Passed as a bound parameter.
+ */
+export const STOCK_KEY_STRIP_PATTERN = `[#[:space:]${STOCK_DASHES}]`
+
+const STOCK_KEY_STRIP_RE = new RegExp(`[#\\s${STOCK_DASHES}]`, 'g')
+
+/**
+ * Canonical identity of a full stock number: uppercase, with "#", whitespace and separator
+ * hyphens removed. Leading zeros and suffixes are KEPT ("00152" ≠ "152", "S123A" ≠ "S123") —
+ * those are different vehicles. Returns '' when there is no usable stock number.
+ */
+export function canonicalStockKey(stock: string | null | undefined): string {
+  return (stock ?? '').toUpperCase().replace(STOCK_KEY_STRIP_RE, '')
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Does a QuickBooks line description bill this stock number?
+ *  - "#TOKEN" form (what the app writes): the token must be the WHOLE stock — "#S123" never
+ *    matches "#S123A", "#S123-A" or "#S1234". Case, spaces and hyphens inside the token are ignored.
+ *  - Bare form (hand-typed lines with no "#"): only the LAST word of the description, and only
+ *    when the line carries no "#" token at all and the stock contains a digit — otherwise it is
+ *    ambiguous and not treated as a match.
+ * `stockKey` must already be canonical (canonicalStockKey).
+ */
+export function descriptionMatchesStockKey(description: string | null | undefined, stockKey: string): boolean {
+  if (!stockKey || !description) return false
+  const d = description.toUpperCase()
+  if (d.includes('#')) {
+    const body = [...stockKey].map(escapeRegExp).join(`[\\s${STOCK_DASHES}]*`)
+    return new RegExp(`#\\s*${body}(?![${STOCK_DASHES}]*[A-Z0-9])`).test(d)
+  }
+  if (stockKey.length < 4 || !/\d/.test(stockKey)) return false
+  const last = d.trim().split(/\s+/).pop() ?? ''
+  return canonicalStockKey(last) === stockKey
+}
+
+/**
+ * QuickBooks' own void marker ("Voided" prepended to PrivateNote). Deliberately strict: a $0
+ * invoice WITHOUT the marker still counts as service history, so a repeat is never missed.
+ */
+export function isVoidedQbInvoice<T extends { PrivateNote?: string | null }>(inv: T): boolean {
+  return /^\s*voided\b/i.test(String(inv.PrivateNote ?? ''))
+}
+
+export type QueuedRetryDecision =
+  | { kind: 'write' }
+  | { kind: 'link'; ref: string }
+  | { kind: 'hold'; reason: string }
+
+/**
+ * What a queue retry may do with a check-in whose QuickBooks write failed (possibly AFTER the
+ * line was saved). The proof is the baseline of matching line refs recorded before the first
+ * write attempt — never the mere existence of an older line for the same stock:
+ *   - no line beyond the baseline           → the write never landed → write it now
+ *   - exactly one new line, no other writer → that IS our line → link it, never write again
+ *   - anything else                         → cannot prove → hold for manual review
+ * A repeat (history existed before this scan) is never billed without its recorded manager
+ * approval, and a scan queued before this protection existed is written only with a clean history.
+ */
+export function decideQueuedRetry(p: {
+  /** A qb_write_intent event (with the baseline) exists for this scan. */
+  hasIntent: boolean
+  baselineRefs: readonly string[]
+  currentRefs: readonly string[]
+  /** Other approved scans of this stock created BEFORE this one. */
+  priorScanCount: number
+  /** Other approved scans of this stock that could have written a line since this one was queued. */
+  competingScanCount: number
+  /** A repeat_approved event exists for this scan. */
+  repeatApproved: boolean
+}): QueuedRetryDecision {
+  if (!p.hasIntent) {
+    if (p.currentRefs.length === 0 && p.priorScanCount === 0 && p.competingScanCount === 0) return { kind: 'write' }
+    return { kind: 'hold', reason: 'Queued before repeat protection and this stock number has other billing history. Check QuickBooks, then attach the invoice by hand.' }
+  }
+  const isRepeat = p.baselineRefs.length > 0 || p.priorScanCount > 0
+  if (isRepeat && !p.repeatApproved) {
+    return { kind: 'hold', reason: 'This stock number was billed before and no manager approval is recorded for billing it again.' }
+  }
+  // Another visit of this stock was billed or queued since: nothing automatic is unambiguous now.
+  if (p.competingScanCount > 0) {
+    return { kind: 'hold', reason: 'Another check-in of this stock number was billed or queued after this one. Check QuickBooks before billing.' }
+  }
+  const baseline = new Set(p.baselineRefs)
+  const fresh = p.currentRefs.filter((r) => !baseline.has(r))
+  if (fresh.length === 0) return { kind: 'write' }
+  if (fresh.length === 1) return { kind: 'link', ref: fresh[0] }
+  return { kind: 'hold', reason: 'QuickBooks shows a new line for this stock number that cannot be tied to this check-in. Check QuickBooks before billing.' }
+}
+
 /**
  * Resolve a dealership from a stock number by longest matching stock_prefix (case-
  * insensitive startsWith). This supports multi-character prefixes (e.g. "AP" →

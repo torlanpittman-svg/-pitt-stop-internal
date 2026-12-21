@@ -145,8 +145,12 @@ export function qboEscape(value: string): string {
  * Run a read-only QBO SQL-like query. Returns the `QueryResponse` object,
  * e.g. `{ Customer: [...] }` or `{ Invoice: [...] }` (empty object if no rows).
  */
-export async function queryQBO<T = Record<string, unknown>>(query: string): Promise<T> {
+export async function queryQBO<T = Record<string, unknown>>(query: string, options?: { requireResponse: boolean }): Promise<T> {
   const data = await qbApiRequest<{ QueryResponse?: T }>({ path: '/query', query: { query } })
+  // A missing response cannot establish that it is safe to bill a vehicle.
+  if (options?.requireResponse && (!data.QueryResponse || typeof data.QueryResponse !== 'object' || Array.isArray(data.QueryResponse) || 'Fault' in data)) {
+    throw new Error('QuickBooks did not return a valid query result.')
+  }
   return (data.QueryResponse ?? {}) as T
 }
 

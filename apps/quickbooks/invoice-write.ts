@@ -147,6 +147,7 @@ export async function nextInvoiceDocNumber(): Promise<string | null> {
 }
 
 export async function createDealerInvoice(params: {
+  requestId?: string
   customerId:  string
   itemId:      string
   line:        DealerLineInput
@@ -167,7 +168,10 @@ export async function createDealerInvoice(params: {
   const docNumber = await nextInvoiceDocNumber()
   if (docNumber) body.DocNumber = docNumber
 
-  const res = await qbApiRequest<{ Invoice: RawInvoice }>({ method: 'POST', path: '/invoice', body })
+  const res = await qbApiRequest<{ Invoice: RawInvoice }>({
+    method: 'POST', path: '/invoice', body,
+    ...(params.requestId && { query: { requestid: params.requestId } }),
+  })
   logger.info(APP, 'invoice.created', { id: res.Invoice.Id, docNumber: res.Invoice.DocNumber, requestedDocNumber: docNumber })
   if (!res.Invoice.DocNumber) {
     logger.error(APP, 'invoice.created_without_number', { id: res.Invoice.Id, requestedDocNumber: docNumber })
@@ -182,6 +186,9 @@ export async function createDealerInvoice(params: {
  * should re-fetch and retry.
  */
 export async function appendDealerLine(params: {
+  requestId?: string
+  customerId?: string
+  expectedSyncToken?: string
   invoiceId: string
   itemId:    string
   line:      DealerLineInput
@@ -190,6 +197,13 @@ export async function appendDealerLine(params: {
 }): Promise<WrittenInvoice> {
   const fetched = await qbApiRequest<{ Invoice: RawInvoice }>({ path: `/invoice/${params.invoiceId}` })
   const inv = fetched.Invoice
+  // The invoice may have been edited between the stock check and the write.
+  if (params.customerId && (
+    (inv.CustomerRef as { value?: string } | undefined)?.value !== params.customerId ||
+    inv.SyncToken !== params.expectedSyncToken || !(Number(inv.Balance) > 0) || inv.EmailStatus === 'EmailSent'
+  )) {
+    throw new Error('The dealer invoice changed. Check the stock history again before billing.')
+  }
   const nextLines = [...(inv.Line ?? []), buildSalesLine(params.itemId, params.line)]
 
   const nextBody: Record<string, unknown> = { ...inv, Line: nextLines, sparse: false }
@@ -200,6 +214,7 @@ export async function appendDealerLine(params: {
     method: 'POST',
     path:   '/invoice',
     body:   nextBody,
+    ...(params.requestId && { query: { requestid: params.requestId } }),
   })
   logger.info(APP, 'invoice.line_appended', {
     id: res.Invoice.Id, docNumber: res.Invoice.DocNumber, lines: res.Invoice.Line?.length,

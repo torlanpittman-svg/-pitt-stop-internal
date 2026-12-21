@@ -4,7 +4,7 @@
  * rules.ts). The orchestration in attach-invoice.ts composes these.
  */
 import type { QBEnvironment } from '@/apps/quickbooks/config'
-import { matchDealershipByStock, normalizeStock } from './rules'
+import { matchDealershipByStock, canonicalStockKey, descriptionMatchesStockKey } from './rules'
 
 /**
  * Environment guard. A production Work Board job must only ever be linked to a
@@ -32,7 +32,7 @@ export function canLinkInvoice(
  */
 export function parseStockFromNotes(notes: string | null | undefined): string | null {
   if (!notes) return null
-  const m = notes.match(/Stock:\s*([A-Za-z0-9][A-Za-z0-9-]*)/i)
+  const m = notes.match(/\bStock:[ \t]*#?[ \t]*([A-Za-z0-9][A-Za-z0-9 -]*)(?=\||\r?\n|$)/i)
   const v = m?.[1]?.trim()
   return v && v.toLowerCase() !== 'n' && v.toLowerCase() !== 'na' ? v : null
 }
@@ -61,26 +61,20 @@ export interface InvoiceLineView {
   descriptions: string[]
 }
 
-/**
- * Find an invoice that already carries this stock number on a line — the single
- * idempotency key shared by duplicate-detection AND partial-failure recovery. If
- * a prior attempt wrote the QB line but failed to persist the DB link, a retry
- * finds it here and links to it instead of charging the dealer twice.
- */
+/** Locates a matching line for review. This alone cannot identify the visit. */
 export function findStockLineInvoice(
   stock: string | null | undefined,
   invoices: InvoiceLineView[],
 ): InvoiceLineView | null {
-  const norm = normalizeStock(stock)
+  const norm = canonicalStockKey(stock)
   if (!norm) return null
-  const token = `#${norm}`
   for (const inv of invoices) {
-    if (inv.descriptions.some((d) => d.toUpperCase().includes(token))) return inv
+    if (inv.descriptions.some((d) => descriptionMatchesStockKey(d, norm))) return inv
   }
   return null
 }
 
-export type InvoiceLinkStatus = 'none' | 'pending' | 'queued' | 'linked' | 'failed'
+export type InvoiceLinkStatus = 'needs_review' | 'no_charge' | 'none' | 'pending' | 'queued' | 'linked' | 'failed'
 
 /**
  * Display status for a Job's dealer invoice, derived from its scan row.
@@ -94,8 +88,10 @@ export function mapInvoiceStatus(
   scan: { qbInvoiceNumber: string | null; qbSyncStatus: string | null } | null | undefined,
 ): InvoiceLinkStatus {
   if (!scan) return 'none'
-  if (scan.qbSyncStatus === 'synced' && scan.qbInvoiceNumber) return 'linked'
-  if (scan.qbSyncStatus === 'queued') return 'queued'
+  if (scan.qbSyncStatus === 'no_charge') return 'no_charge'
+  if (scan.qbSyncStatus === 'synced' || scan.qbInvoiceNumber) return 'linked'
+  if (scan.qbSyncStatus === 'needs_review' || scan.qbSyncStatus === 'writing') return 'needs_review'
+  if (scan.qbSyncStatus === 'queued' || scan.qbSyncStatus === 'syncing') return 'queued'
   if (scan.qbSyncStatus === 'error') return 'failed'
   return 'pending'
 }

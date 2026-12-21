@@ -4,7 +4,7 @@ const c = vi.hoisted(() => ({ token: vi.fn(), fetch: vi.fn() }))
 vi.mock('./connection', () => ({ getValidAccessToken: c.token }))
 vi.mock('@/platform/logger', () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }))
 
-import { qbUploadAttachment } from './client'
+import { queryQBO, qbUploadAttachment } from './client'
 
 const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
 const base = { metadata: { FileName: 'x.jpg' }, content: Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x11]), contentType: 'image/jpeg', filename: 'x.jpg' }
@@ -13,6 +13,16 @@ beforeEach(() => {
   c.token.mockReset().mockResolvedValue({ accessToken: 'tok', realmId: '123', environment: 'production' })
   c.fetch.mockReset()
   vi.stubGlobal('fetch', c.fetch)
+})
+
+describe('required invoice history', () => {
+  it('distinguishes a valid empty result from a missing response or a fault', async () => {
+    const query = 'select * from Invoice'
+    c.fetch.mockResolvedValueOnce(ok({ QueryResponse: {} })).mockResolvedValueOnce(ok({ Fault: {} })).mockResolvedValueOnce(ok({}))
+    await expect(queryQBO(query, { requireResponse: true })).resolves.toEqual({})
+    await expect(queryQBO(query, { requireResponse: true })).rejects.toThrow()
+    await expect(queryQBO(query, { requireResponse: true })).rejects.toThrow()
+  })
 })
 
 describe('qbUploadAttachment', () => {

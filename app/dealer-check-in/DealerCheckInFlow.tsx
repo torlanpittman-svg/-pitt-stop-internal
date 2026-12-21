@@ -6,19 +6,21 @@
  * Both entry options feed the SAME pipeline: image → /api/dealer-checkin/ocr
  * (stores the original tag image + returns OCR fields) → a clean review screen
  * where every field is editable. The employee's confirmed values are the source
- * of truth. "Confirm and Send to QuickBooks" is the ONLY path that writes, and
- * it sends X-QB-Write-Approved: true (unchanged production write flow).
+ * of truth. Repeat charges require an individual manager PIN.
+ * No-charge redos go only to the Work Board.
  *
  * The review screen intentionally shows NO confidence scores or OCR internals.
  */
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { resolveBack } from '@/app/components/back-origin'
 import NavHeader from '@/app/components/NavHeader'
 import { newClientRequestId, blankFields } from '@/apps/dealer-checkin/scan-session'
 import { sanitizePriceText, priceFieldValue, resolvePrice, type PriceText } from '@/apps/dealer-checkin/price-input'
 import PhotoInput from '@/app/components/PhotoInput'
 import AddDealerForm from '@/app/components/AddDealerForm'
+import RepeatApproval, { type RepeatDecision } from './RepeatApproval'
+import CheckInProgress from './CheckInProgress'
 import { VIN_SUFFIX_STOCK_RE } from '@/apps/dealer-checkin/rules'
 
 type Phase = 'entry' | 'camera' | 'processing' | 'review' | 'submitting' | 'done'
@@ -30,7 +32,7 @@ interface Preview {
   linePreview: string
   pricing: { promptRequired: boolean; signals: string[]; standardRate: number; newVehicleRate: number; defaultRate: number }
   invoiceTarget: { action: 'append' | 'create'; invoiceNumber?: string | null }
-  duplicate: { reason: string; existingInvoiceNumber?: string | null; existingOrderId?: string } | null
+  duplicate: { kind?: string; reason: string; existingInvoiceNumber?: string | null; existingOrderId?: string } | null
   warnings: string[]
 }
 
@@ -52,9 +54,7 @@ const STOCK_RE = /^[A-Za-z]{1,3}[- ]?\d{2,}$/
 export default function DealerCheckInFlow({ canManageDealers = false }: { canManageDealers?: boolean }) {
   const router = useRouter()
   // Back target: Check In when reached via Smart Check-In (?from=check-in), else Work Board fallback.
-  // Resolved AFTER mount so SSR + first client render match (no hydration mismatch); allowlist-only.
-  const [backTarget, setBackTarget] = useState<{ href: string; label: string }>({ href: '/work-board', label: 'Work Board' })
-  useEffect(() => { setBackTarget(resolveBack(new URLSearchParams(window.location.search).get('from'), { href: '/work-board', label: 'Work Board' })) }, [])
+  const backTarget = resolveBack(useSearchParams().get('from'), { href: '/work-board', label: 'Work Board' })
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const submittingRef = useRef(false)
@@ -67,7 +67,6 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
   const [phase, setPhase] = useState<Phase>('entry')
   const [camReady, setCamReady] = useState(false)
   const [camFailed, setCamFailed] = useState(false)
-  const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   // captured image + OCR
@@ -82,6 +81,8 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
   const [fields, setFields] = useState<Fields>({ stockNumber: '', year: '', make: '', model: '', color: '' })
   const [preview, setPreview] = useState<Preview | null>(null)
   const [resolving, setResolving] = useState(false)
+  const [previewFailed, setPreviewFailed] = useState(false)
+  const [submittingRedo, setSubmittingRedo] = useState(false)
 
   // Dealer override: full configured list + the operator's explicit choice (source
   // of truth once set) + the dealer the OCR/stock originally implied (for audit).
@@ -150,7 +151,10 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
       setDealers(opts)
     } catch { /* dropdown stays empty; dealer still resolves from the stock prefix */ }
   }, [])
-  useEffect(() => { void loadDealers() }, [loadDealers])
+  useEffect(() => {
+    const timer = setTimeout(loadDealers, 0)
+    return () => clearTimeout(timer)
+  }, [loadDealers])
   const [addingDealer, setAddingDealer] = useState(false)
 
   const captureFrame = useCallback((): Promise<Blob | null> => {
@@ -167,68 +171,15 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
     })
   }, [])
 
-  // ── Shared pipeline: image → OCR + store → review ───────────────────────────
-  const processImage = useCallback(async (file: Blob) => {
-    // Fresh scan: drop every trace of any prior/abandoned scan and mint a new
-    // idempotency key so stale state can never leak into this one.
-    if (previewTimer.current) { clearTimeout(previewTimer.current); previewTimer.current = null }
-    if (objectUrlRef.current) { URL.revokeObjectURL(objectUrlRef.current); objectUrlRef.current = null }
-    submittingRef.current = false
-    clientRequestIdRef.current = newClientRequestId()
-    setPreview(null); setSelectedDealerId(null); setOcrDealer(null); setVin(null)
-    setNewVehicle(false); setPriceOverride(null); setPriceErrorShown(false); setOverrideFormat(false); setUrgent(false); setWriteResult(null)
-    setImageHash(null); setRawOcr(null); setOcrValues(null); setStoredUrl(null); setFields(blankFields())
-    setPhase('processing'); setError(null); setStatus('Reading tag…')
-    startedAt.current = Date.now()
-    // Instant LOCAL preview — this is what stays visible through editing. It is
-    // offline-safe and can never 404, unlike the remote Blob URL.
-    const localUrl = URL.createObjectURL(file)
-    objectUrlRef.current = localUrl
-    setImageUrl(localUrl)
-    try {
-      const form = new FormData()
-      form.append('tagImage', new File([file], 'tag.jpg', { type: 'image/jpeg' }))
-      const res = await fetch('/api/dealer-checkin/ocr', { method: 'POST', body: form })
-      const d = await res.json()
-      if (!res.ok || d.ok === false) throw new Error(d.error || 'Could not read the tag')
-
-      // Keep the Blob URL only for the audit payload — do NOT swap it into the
-      // on-screen preview (a slow/failed Blob load must not blank the image).
-      if (d.photoUrl) setStoredUrl(d.photoUrl)
-      setImageHash(d.imageHash ?? null)
-      setRawOcr(d.rawOcr ?? null)
-      const ocr = {
-        stockNumber: d.stockNumber ?? '', year: d.year ?? '', make: d.make ?? '',
-        model: d.model ?? '', color: d.color ?? '',
-      }
-      setOcrValues(ocr)
-      setFields({
-        stockNumber: ocr.stockNumber, year: ocr.year, make: ocr.make, model: ocr.model, color: ocr.color,
-      })
-
-      // background VIN enrichment (non-blocking) — only fills empty vehicle fields
-      void enrichVin(file)
-
-      // Default the Dealer field to whatever the stock/OCR implies; remember it so
-      // an operator override can be recorded against it.
-      setSelectedDealerId(null)
-      const p = await runPreview(ocr.stockNumber, false)
-      setOcrDealer(p?.dealership ?? null)
-      setPhase('review')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-      setPhase('entry')
-    }
-  }, [])
-
   // Optional VIN decode from the same image — enriches year/make/model if blank.
-  const enrichVin = useCallback(async (file: Blob) => {
+  const enrichVin = useCallback(async (file: Blob, requestId: string) => {
     try {
       const form = new FormData()
       form.append('vinImage', new File([file], 'vin.jpg', { type: 'image/jpeg' }))
       const res = await fetch('/api/workflow/vin', { method: 'POST', body: form })
       if (!res.ok) return
       const d = await res.json()
+      if (clientRequestIdRef.current !== requestId) return
       if (d.vin) setVin(d.vin)
       setFields((f) => ({
         ...f,
@@ -247,23 +198,90 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
     // Only the LATEST request may update the screen: a slower stock-prefix preview that
     // returns after the operator picked a dealer must not paint the old dealer back.
     const seq = ++previewSeq.current
+    setPreview(null)
+    setPreviewFailed(false)
+    setError(null)
     setResolving(true)
     try {
       const res = await fetch('/api/dealer-checkin/preview', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stockNumber, tagColor: isNewVehicle ? 'white' : 'yellow', dealershipId: dealershipId ?? undefined }),
       })
+      if (!res.ok) throw new Error('Preview unavailable')
       const p = (await res.json()) as Preview
       if (seq !== previewSeq.current) return null
       setPreview(p)
       return p
-    } catch { return null /* keep last preview */ } finally { if (seq === previewSeq.current) setResolving(false) }
+    } catch {
+      if (seq === previewSeq.current) setPreviewFailed(true)
+      return null
+    } finally { if (seq === previewSeq.current) setResolving(false) }
   }, [])
+
+  // ── Shared pipeline: image → OCR + store → review ───────────────────────────
+  const processImage = useCallback(async (file: Blob) => {
+    // Fresh scan: drop every trace of any prior/abandoned scan and mint a new
+    // idempotency key so stale state can never leak into this one.
+    if (previewTimer.current) { clearTimeout(previewTimer.current); previewTimer.current = null }
+    if (objectUrlRef.current) { URL.revokeObjectURL(objectUrlRef.current); objectUrlRef.current = null }
+    submittingRef.current = false
+    const requestId = newClientRequestId()
+    clientRequestIdRef.current = requestId
+    setPreview(null); setSelectedDealerId(null); setOcrDealer(null); setVin(null)
+    setNewVehicle(false); setPriceOverride(null); setPriceErrorShown(false); setOverrideFormat(false); setUrgent(false); setWriteResult(null)
+    setImageHash(null); setRawOcr(null); setOcrValues(null); setStoredUrl(null); setFields(blankFields())
+    setPhase('processing'); setError(null)
+    startedAt.current = Date.now()
+    // Instant LOCAL preview — this is what stays visible through editing. It is
+    // offline-safe and can never 404, unlike the remote Blob URL.
+    const localUrl = URL.createObjectURL(file)
+    objectUrlRef.current = localUrl
+    setImageUrl(localUrl)
+    try {
+      const form = new FormData()
+      form.append('tagImage', new File([file], 'tag.jpg', { type: 'image/jpeg' }))
+      const res = await fetch('/api/dealer-checkin/ocr', { method: 'POST', body: form })
+      const d = await res.json()
+      if (clientRequestIdRef.current !== requestId) return
+      if (!res.ok || d.ok === false) throw new Error(d.error || 'Could not read the tag')
+
+      // Keep the Blob URL only for the audit payload — do NOT swap it into the
+      // on-screen preview (a slow/failed Blob load must not blank the image).
+      if (d.photoUrl) setStoredUrl(d.photoUrl)
+      setImageHash(d.imageHash ?? null)
+      setRawOcr(d.rawOcr ?? null)
+      const ocr = {
+        stockNumber: d.stockNumber ?? '', year: d.year ?? '', make: d.make ?? '',
+        model: d.model ?? '', color: d.color ?? '',
+      }
+      setOcrValues(ocr)
+      setFields({
+        stockNumber: ocr.stockNumber, year: ocr.year, make: ocr.make, model: ocr.model, color: ocr.color,
+      })
+
+      // background VIN enrichment (non-blocking) — only fills empty vehicle fields
+      void enrichVin(file, requestId)
+
+      // Default the Dealer field to whatever the stock/OCR implies; remember it so
+      // an operator override can be recorded against it.
+      setSelectedDealerId(null)
+      const p = await runPreview(ocr.stockNumber, false)
+      if (clientRequestIdRef.current !== requestId) return
+      setOcrDealer(p?.dealership ?? null)
+      setPhase('review')
+    } catch (err) {
+      if (clientRequestIdRef.current !== requestId) return
+      setError(err instanceof Error ? err.message : String(err))
+      setPhase('entry')
+    }
+  }, [enrichVin, runPreview])
 
   // Debounced re-resolve when the stock number changes. If the operator has
   // explicitly chosen a dealer, that choice persists (source of truth); otherwise
   // the dealer follows the new stock prefix.
   const onStockChange = useCallback((value: string) => {
+    previewSeq.current++
+    setPreview(null); setPreviewFailed(false); setError(null); setResolving(true)
     setFields((f) => ({ ...f, stockNumber: value }))
     setOverrideFormat(false)
     if (previewTimer.current) clearTimeout(previewTimer.current)
@@ -294,6 +312,8 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
     if (previewTimer.current) { clearTimeout(previewTimer.current); previewTimer.current = null }
     if (objectUrlRef.current) { URL.revokeObjectURL(objectUrlRef.current); objectUrlRef.current = null }
     submittingRef.current = false
+    previewSeq.current++
+    setResolving(false); setPreviewFailed(false)
     // An abandoned (never-confirmed) upload leaves an orphaned Blob → clean it up.
     if (abandonBlob && storedUrl && !writeResult) {
       void fetch('/api/dealer-checkin/abandon', {
@@ -303,7 +323,7 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
     }
     clientRequestIdRef.current = newClientRequestId()
     setPreview(null); setError(null); setNewVehicle(false); setPriceOverride(null); setPriceErrorShown(false)
-    setOverrideFormat(false); setUrgent(false); setWriteResult(null); setVin(null); setStatus(null)
+    setOverrideFormat(false); setUrgent(false); setWriteResult(null); setVin(null)
     setImageUrl(null); setStoredUrl(null); setImageHash(null); setRawOcr(null); setOcrValues(null)
     setSelectedDealerId(null); setOcrDealer(null)
     setFields(blankFields())
@@ -329,12 +349,14 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
   const price = resolvePrice(priceOverride, suggestedRate)
   const rate = price.ok ? price.rate : null
 
-  const confirm = useCallback(async (force = false) => {
+  const confirm = useCallback(async (decision?: RepeatDecision) => {
     if (submittingRef.current || writeResult) return // no concurrent / repeat submits
     if (!preview?.dealership?.qbCustomerId) { setError('No dealer matches this stock number.'); return }
     // An empty/invalid price blocks the send — the suggested rate is never submitted in its place.
-    if (rate === null) { setPriceErrorShown(true); priceInputRef.current?.focus(); return }
+    const redo = !!decision && 'noCharge' in decision
+    if (!redo && rate === null) { setPriceErrorShown(true); priceInputRef.current?.focus(); return }
     submittingRef.current = true
+    setSubmittingRedo(redo)
     setPhase('submitting'); setError(null)
     try {
       const res = await fetch('/api/dealer-checkin', {
@@ -346,15 +368,14 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
           year: fields.year || null, make: fields.make || null, model: fields.model || null, color: fields.color || null,
           vin: vin ?? null,
           tagColor: newVehicle ? 'white' : 'yellow',
-          rate,
-          force,
+          rate: redo ? 0 : rate,
+          ...decision,
           photoUrl: storedUrl, imageHash, rawOcr, ocrValues,
           // Confirmed dealer = source of truth; OCR dealer sent for the audit trail.
-          dealershipId: selectedDealerId ?? undefined,
+          dealershipId: preview.dealership.id,
           ocrDealershipId: ocrDealer?.id ?? null,
           ocrDealershipName: ocrDealer?.name ?? null,
           clientRequestId: clientRequestIdRef.current, // idempotency key for this scan
-          approvedBy: 'operator',
           urgent,
           scanDurationMs: Date.now() - startedAt.current,
         }),
@@ -367,19 +388,20 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
         })
         setPhase('done'); return
       }
-      if (result.outcome === 'duplicate' && !force) {
-        setPreview((p) => (p ? { ...p, duplicate: result.duplicate ?? p.duplicate } : p))
+      if (result.outcome === 'duplicate') {
+        const duplicate = result.duplicate ?? { kind: 'busy', reason: result.error || 'A check-in is already in progress. Check the Work Board first.' }
+        setPreview((p) => (p ? { ...p, duplicate } : p))
         setPhase('review'); return
       }
       setError(result.error || `Could not complete (${result.outcome}). Try again.`)
       setPhase('review')
     } catch {
-      setError('QuickBooks unreachable. Your scan is saved — tap Retry.')
+      setError('Could not confirm the result. Check the Work Board before retrying this scan.')
       setPhase('review')
     } finally {
       submittingRef.current = false
     }
-  }, [preview, fields, vin, newVehicle, rate, storedUrl, imageHash, rawOcr, ocrValues, selectedDealerId, ocrDealer, writeResult, urgent])
+  }, [preview, fields, vin, newVehicle, rate, storedUrl, imageHash, rawOcr, ocrValues, ocrDealer, writeResult, urgent])
 
   // Smart Check-In hand-off: if the intake stashed a pre-scanned dealer tag, resume STRAIGHT into the
   // review (seed image + OCR fields + dealer preview) WITHOUT re-running OCR. Reuses the exact same
@@ -394,20 +416,22 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
     try { sessionStorage.removeItem('ps_intake_dealer') } catch { /* ignore */ }
     let d: { photoUrl?: string | null; imageHash?: string | null; rawOcr?: unknown; stockNumber?: string; year?: string; make?: string; model?: string; color?: string }
     try { d = JSON.parse(raw) } catch { return }
-    if (d.photoUrl) { setImageUrl(d.photoUrl); setStoredUrl(d.photoUrl) }
-    setImageHash(d.imageHash ?? null)
-    setRawOcr(d.rawOcr ?? null)
-    const ocr = { stockNumber: d.stockNumber ?? '', year: d.year ?? '', make: d.make ?? '', model: d.model ?? '', color: d.color ?? '' }
-    setOcrValues(ocr)
-    setFields({ stockNumber: ocr.stockNumber, year: ocr.year, make: ocr.make, model: ocr.model, color: ocr.color })
-    setPhase('processing')
-    ;(async () => {
+    const requestId = clientRequestIdRef.current
+    void Promise.resolve().then(async () => {
+      if (clientRequestIdRef.current !== requestId) return
+      if (d.photoUrl) { setImageUrl(d.photoUrl); setStoredUrl(d.photoUrl) }
+      setImageHash(d.imageHash ?? null)
+      setRawOcr(d.rawOcr ?? null)
+      const ocr = { stockNumber: d.stockNumber ?? '', year: d.year ?? '', make: d.make ?? '', model: d.model ?? '', color: d.color ?? '' }
+      setOcrValues(ocr)
+      setFields(ocr)
+      setPhase('processing')
       const p = await runPreview(ocr.stockNumber, false)
+      if (clientRequestIdRef.current !== requestId) return
       setOcrDealer(p?.dealership ?? null)
       setPhase('review')
-    })()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    })
+  }, [runPreview])
 
   const dealerOk = Boolean(preview?.dealership?.qbCustomerId)
   // The dropdown value: the operator's explicit choice, else the resolved dealer.
@@ -417,7 +441,9 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
   const currentDealer = dealers.find((d) => d.dealershipId === currentDealerId)
   const stockValid = STOCK_RE.test(fields.stockNumber.trim())
     || (!!currentDealer && !currentDealer.stockPrefix && VIN_SUFFIX_STOCK_RE.test(fields.stockNumber.trim()))
-  const canSend = dealerOk && !preview?.duplicate && (stockValid || overrideFormat)
+  const ready = dealerOk && !resolving && !previewFailed && !!fields.stockNumber.trim() && (stockValid || overrideFormat)
+  const canSend = ready && !preview?.duplicate
+  const repeat = preview?.duplicate && (!preview.duplicate.kind || preview.duplicate.kind === 'repeat')
 
   // ── UI ──────────────────────────────────────────────────────────────────────
   return (
@@ -467,9 +493,12 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
       )}
 
       {phase === 'processing' && (
-        <div className="flex-1 flex flex-col items-center justify-center gap-3">
-          <div className="w-10 h-10 border-3 border-white/30 border-t-white rounded-full animate-spin" />
-          <p className="text-lg">{status ?? 'Working…'}</p>
+        <div className="flex-1 flex flex-col items-center justify-center">
+          {/* Two distinct waits: reading the tag, then the stock-history check. The key restarts
+              the elapsed count when one hands over to the other. */}
+          {resolving
+            ? <CheckInProgress key="history" label="Checking stock history…" />
+            : <CheckInProgress key="tag" label="Reading tag…" />}
         </div>
       )}
 
@@ -488,19 +517,36 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
             />
           )}
 
+          {preview?.duplicate && (
+            <div role="alert" className="mb-3 rounded-2xl border border-amber-600 bg-amber-950/40 p-4 break-words">
+              <h2 className="text-amber-300 text-lg font-bold">{repeat ? 'Stock number seen before' : 'Check the Work Board'}</h2>
+              <p className="text-amber-100 mt-1">{preview.duplicate.reason}</p>
+              {!repeat && (preview.duplicate.existingOrderId ? (
+                <button type="button" className="mt-2 min-h-12 underline" onClick={() => router.push(`/orders/${preview.duplicate!.existingOrderId}`)}>
+                  Open existing job
+                </button>
+              ) : (
+                <button type="button" className="mt-2 min-h-12 underline" onClick={() => void runPreview(fields.stockNumber, newVehicle, selectedDealerId)}>
+                  Check stock again
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="rounded-2xl bg-gray-900 border border-gray-800 divide-y divide-gray-800">
             <div className="px-4 py-3">
               <div className="flex items-center justify-between">
                 <p className="text-gray-500 text-xs uppercase tracking-widest">Dealer</p>
-                <span className="text-gray-600 text-xs">{resolving ? 'checking…' : selectedDealerId ? 'changed' : ''}</span>
+                <span className="text-gray-600 text-xs">{selectedDealerId ? 'changed' : ''}</span>
               </div>
               <select
+                aria-label="Dealer"
                 value={currentDealerId}
                 onChange={(e) => onDealerChange(e.target.value)}
-                className={`mt-0.5 -ml-0.5 w-full bg-transparent outline-none text-lg font-semibold appearance-none ${dealerOk ? 'text-white' : 'text-amber-400'}`}
+                className={`mt-0.5 -ml-0.5 w-full bg-transparent outline-none text-lg font-semibold appearance-none ${dealerOk || resolving ? 'text-white' : 'text-amber-400'}`}
               >
                 <option value="" disabled className="bg-gray-900 text-gray-400">
-                  {preview?.dealership?.name ?? 'Select dealer'}
+                  {resolving ? 'Looking up dealer…' : preview?.dealership?.name ?? 'Select dealer'}
                 </option>
                 {dealers.map((d) => (
                   <option key={d.dealershipId} value={d.dealershipId} className="bg-gray-900 text-white">{d.name}</option>
@@ -523,6 +569,14 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
             )}
             <EditRow label="Stock Number" value={fields.stockNumber} onChange={onStockChange} autoCapitalize="characters" mono
                      warn={!stockValid && fields.stockNumber.length > 0 && !overrideFormat} />
+            {/* Directly under the stock number so it stays in view on a phone with the keyboard
+                open. One indicator per check; a new stock or dealer restarts the count. */}
+            {resolving && (
+              <div className="px-4 py-3 bg-black/40">
+                <CheckInProgress compact label="Checking stock history…"
+                  key={`${fields.stockNumber.trim()}|${selectedDealerId ?? ''}`} />
+              </div>
+            )}
             <div className="grid grid-cols-2 divide-x divide-gray-800">
               <EditRow label="Year" value={fields.year} onChange={(v) => setFields((f) => ({ ...f, year: v }))} inputMode="numeric" />
               <EditRow label="Make" value={fields.make} onChange={(v) => setFields((f) => ({ ...f, make: v }))} />
@@ -538,11 +592,20 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
                      error={priceErrorShown && !price.ok ? price.error : undefined} />
           </div>
 
-          <p className="text-gray-500 text-sm mt-3">
-            {preview?.invoiceTarget.action === 'append'
-              ? `Adds to open invoice #${preview.invoiceTarget.invoiceNumber}`
-              : 'Starts a new invoice'}
-          </p>
+          {previewFailed && (
+            <div role="alert" className="mt-3 rounded-xl border border-red-600 p-3">
+              <p>Could not check stock history. Billing is paused.</p>
+              <button type="button" className="mt-2 min-h-12 w-full rounded-xl bg-white text-black font-semibold"
+                onClick={() => void runPreview(fields.stockNumber, newVehicle, selectedDealerId)}>Retry stock check</button>
+            </div>
+          )}
+          {dealerOk && preview && (
+            <p className="text-gray-300 text-sm mt-3">
+              {preview.invoiceTarget.action === 'append'
+                ? `Billing adds to open invoice #${preview.invoiceTarget.invoiceNumber}`
+                : 'Billing starts a new invoice'}
+            </p>
+          )}
 
           {/* Urgency — dealer needs it back ASAP. Visual + Work Board priority only; no pricing impact. */}
           <button type="button" onClick={() => setUrgent((u) => !u)}
@@ -556,49 +619,47 @@ export default function DealerCheckInFlow({ canManageDealers = false }: { canMan
             </button>
           )}
 
-          {!dealerOk && fields.stockNumber.length > 0 && !resolving && (
-            <p className="mt-3 text-amber-400 text-center text-sm">No dealer matched the stock prefix — pick the correct dealer above, or check the prefix (K / U / S / T).</p>
+          {!dealerOk && fields.stockNumber.length > 0 && !resolving && !previewFailed && (
+            <p className="mt-3 text-amber-400 text-center text-sm">Select the dealership above or check the stock number.</p>
           )}
 
-          {preview?.duplicate && (
-            <div className="mt-3 rounded-2xl border border-amber-700 bg-amber-950/40 p-4">
-              <p className="text-amber-300 font-semibold">Possible duplicate</p>
-              <p className="text-amber-200/80 text-sm mt-1">{preview.duplicate.reason}</p>
-            </div>
-          )}
-
-          {error && <p className="mt-3 text-red-400 text-center text-sm">{error}</p>}
+          {error && <p role="alert" className="mt-3 text-red-300 text-center">{error}</p>}
 
           <div className="mt-auto pt-5 space-y-3">
             {canSend && (
-              <button onClick={() => confirm(false)} className="w-full h-16 rounded-2xl bg-green-600 active:bg-green-700 text-white text-xl font-bold">
+              <button onClick={() => confirm()} className="w-full h-16 rounded-2xl bg-green-600 active:bg-green-700 text-white text-xl font-bold">
                 Confirm and Send to QuickBooks
               </button>
             )}
-            {preview?.duplicate && (
-              <button onClick={() => confirm(true)} className="w-full h-14 rounded-2xl border border-amber-600 text-amber-300 text-lg font-semibold">
-                Check In Anyway
-              </button>
+            {ready && repeat && preview?.dealership && (
+              <RepeatApproval key={JSON.stringify([fields, preview.dealership.id, rate])}
+                stock={fields.stockNumber.trim()} dealer={preview.dealership.name} rate={rate} onDecide={confirm} />
             )}
-            <button onClick={reset} className="w-full h-14 rounded-2xl border border-gray-700 text-gray-300 text-lg font-semibold">Start Over</button>
+            <button onClick={reset} className="w-full h-14 rounded-2xl border border-gray-700 text-gray-300 text-lg font-semibold">
+              {preview?.duplicate ? 'Cancel duplicate scan' : 'Start Over'}
+            </button>
           </div>
         </div>
       )}
 
       {phase === 'submitting' && (
-        <div className="flex-1 flex flex-col items-center justify-center gap-4">
-          <div className="w-12 h-12 border-4 border-white/30 border-t-white rounded-full animate-spin" />
-          <p className="text-xl">Writing to QuickBooks…</p>
+        <div className="flex-1 flex flex-col items-center justify-center">
+          <CheckInProgress label={submittingRedo ? 'Adding redo to Work Board…' : 'Checking stock and saving…'} />
         </div>
       )}
 
       {phase === 'done' && writeResult && (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 px-6 text-center">
-          {writeResult.outcome === 'queued' ? (
+          {writeResult.outcome === 'no_charge' ? (
+            <>
+              <p className="text-2xl font-bold">No-charge redo added</p>
+              <p className="text-gray-300 max-w-sm">The vehicle is on the Work Board. No invoice was created or queued.</p>
+            </>
+          ) : writeResult.outcome === 'queued' ? (
             <>
               <div className="text-5xl">⚠️</div>
               <p className="text-2xl font-bold text-amber-300">Queued — not in QuickBooks yet</p>
-              <p className="text-gray-400 max-w-sm">The vehicle is on the Work Board, but QuickBooks was unavailable so the invoice is <span className="text-amber-300 font-semibold">queued</span> and will sync automatically. No invoice exists in QuickBooks yet.</p>
+              <p className="text-gray-400 max-w-sm">The vehicle is on the Work Board. Check the invoice status before trying again.</p>
             </>
           ) : (
             <>

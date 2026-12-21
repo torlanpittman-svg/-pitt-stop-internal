@@ -1,24 +1,10 @@
 /**
- * Attach (or recover) a QuickBooks dealer invoice line for an EXISTING Work Board
- * job — without creating a second job or a duplicate invoice line.
- *
- * Why this exists: normal dealer intake (checkInDealerVehicle) writes the invoice
- * and creates the Job atomically. A Job created another way (a no-photo manual
- * board entry, or a check-in where QB was down and the write queued) has no linked
- * invoice yet. This closes that gap idempotently:
- *
- *   1. ENV GUARD   — never link a sandbox invoice to a production job.
- *   2. IDEMPOTENT  — if the Job already has a synced invoice, return it, write nothing.
- *   3. RECOVER     — before writing, scan the dealer's live invoices for this stock
- *                    (#STOCK). If a prior attempt already wrote the line but failed to
- *                    persist the link, link to THAT invoice — never charge twice.
- *   4. WRITE       — else append to the eligible open+unsent invoice, or create a new one.
- *   5. LINK        — persist the QB invoice onto a dealer_scans row bound to the Job
- *                    (the established linkage rail) + annotate the Job notes.
- *
- * Never sends/emails the invoice. QuickBooks is the source of truth: the target is
- * resolved by a LIVE read every time.
+ * Invoice an existing dealer job. A stock match alone cannot prove a previous
+ * write belongs to this job. Only a receipt recorded for this exact scan can.
  */
+import { retryQueuedCheckIns, type RepeatApprovalGrant } from './service'
+import { isDealerOrder } from '@/apps/workflow/fees'
+import { findStockRepeat } from './repeat'
 import { logger } from '@/platform/logger'
 import { getEnvironment } from '@/apps/quickbooks/config'
 import { listDealerships } from '@/apps/vehicle-entry/db'
@@ -32,28 +18,24 @@ import {
   appendDealerLine,
   getInvoiceLineDescriptions,
 } from '@/apps/quickbooks/invoice-write'
-import { formatLineDescription, STANDARD_RATE } from './rules'
+import { canonicalStockKey, descriptionMatchesStockKey, formatLineDescription, STANDARD_RATE } from './rules'
 import {
   createScan,
   updateScan,
   getScanByServiceOrderId,
   logScanEvent,
-  type NewDealerScan,
-  type DealerScanRow,
+  getLatestScanEvent,
+  claimScanForStockCheck,
 } from './db'
 import {
   canLinkInvoice,
   parseStockFromNotes,
   resolveDealerForOrder,
-  findStockLineInvoice,
   decideAttachAction,
-  type InvoiceLineView,
+  type InvoiceLinkStatus,
 } from './attach-rules'
 
 const APP = 'dealer-checkin:attach'
-
-/** How many of the dealer's most-recent invoices to scan for an existing stock line. */
-const RECOVERY_SCAN_LIMIT = 30
 
 export interface AttachInput {
   serviceOrderId: string
@@ -66,6 +48,7 @@ export interface AttachInput {
 
 export type AttachOutcome =
   | 'already_linked'
+  | 'duplicate'
   | 'recovered'
   | 'appended'
   | 'created'
@@ -77,7 +60,7 @@ export type AttachOutcome =
   | 'environment_blocked'
   | 'error'
 
-export type AttachInvoiceStatus = 'linked' | 'pending' | 'failed'
+export type AttachInvoiceStatus = 'linked' | 'pending' | 'failed' | 'no_charge'
 
 export interface AttachResult {
   ok: boolean
@@ -89,6 +72,8 @@ export interface AttachResult {
   action?: 'appended' | 'created' | 'recovered' | 'already_linked'
   lineAmount?: number
   dealership?: { id: string; name: string; qbCustomerId: string | null }
+  stockNumber?: string
+  duplicate?: { reason: string }
   warnings?: string[]
   error?: string
 }
@@ -99,7 +84,10 @@ function today(): string {
   return new Date().toISOString().slice(0, 10)
 }
 
-export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachResult> {
+export async function attachInvoiceForOrder(
+  input: AttachInput,
+  approval?: RepeatApprovalGrant & { stockNumber: string; dealershipId: string; rate: number },
+): Promise<AttachResult> {
   const sid = input.serviceOrderId
   const base = { serviceOrderId: sid }
 
@@ -114,6 +102,7 @@ export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachR
   // ── Load the Job ────────────────────────────────────────────────────────
   const order = await getOrderWithContext(sid)
   if (!order) return { ...base, ok: false, outcome: 'order_not_found', invoiceStatus: 'pending', error: 'Service order not found' }
+  if (!isDealerOrder(order)) return { ...base, ok: false, outcome: 'no_dealer', invoiceStatus: 'pending', error: 'Dealer jobs only.' }
   if (TERMINAL.includes(order.status)) {
     return { ...base, ok: false, outcome: 'order_inactive', invoiceStatus: 'pending', error: `Order status "${order.status}" is terminal` }
   }
@@ -122,7 +111,10 @@ export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachR
   // A scan linked to a hand-made QuickBooks invoice (qb_invoice_external) is final regardless
   // of its sync status: this Job is already billed and must never be written to QB again.
   const existingScan = await getScanByServiceOrderId(sid)
-  if (existingScan?.qbInvoiceNumber && (existingScan.qbSyncStatus === 'synced' || existingScan.qbInvoiceExternal)) {
+  if (existingScan?.qbSyncStatus === 'no_charge') {
+    return { ...base, ok: false, outcome: 'order_inactive', invoiceStatus: 'no_charge', error: 'This was recorded as a no-charge redo.' }
+  }
+  if (existingScan && (existingScan.qbSyncStatus === 'synced' || existingScan.qbInvoiceExternal || existingScan.qbInvoiceNumber)) {
     return {
       ...base, ok: true, outcome: 'already_linked', action: 'already_linked', invoiceStatus: 'linked',
       invoiceNumber: existingScan.qbInvoiceNumber, lineAmount: existingScan.rate ?? undefined,
@@ -130,9 +122,12 @@ export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachR
   }
 
   // ── Resolve dealer + vehicle line ───────────────────────────────────────
-  const stock = parseStockFromNotes(order.notes)
+  const stock = existingScan?.stockNumber?.trim() || parseStockFromNotes(order.notes)
+  if (!stock || !/[A-Za-z0-9]/.test(stock) || stock.length > 100) return { ...base, ok: false, outcome: 'error', invoiceStatus: 'pending', error: 'Add a stock number before billing this job.' }
   const dealers = await listDealerships(false)
-  const dealer = resolveDealerForOrder({ stock, customerName: order.customerName }, dealers)
+  const dealer = existingScan?.dealershipId
+    ? dealers.find(d => d.id === existingScan.dealershipId)
+    : resolveDealerForOrder({ stock, customerName: order.customerName }, dealers)
   if (!dealer) {
     return { ...base, ok: false, outcome: 'no_dealer', invoiceStatus: 'pending', error: 'Could not resolve a dealership for this job (no stock prefix or matching name)' }
   }
@@ -145,39 +140,76 @@ export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachR
   }
   const dealership = { id: dealer.id, name: dealer.name, qbCustomerId: dealer.qbCustomerId }
   const v = order.vehicle
-  const rate = input.rate ?? dealer.rateDefault ?? STANDARD_RATE
+  const rate = existingScan?.rate ?? input.rate ?? dealer.rateDefault ?? STANDARD_RATE
+  if (!Number.isSafeInteger(rate) || rate <= 0) return { ...base, ok: false, outcome: 'error', invoiceStatus: 'pending', error: 'Check the dealer price.' }
   const description = formatLineDescription({ year: v.year, make: v.make, model: v.model, color: v.color, stockNumber: stock })
 
-  try {
-    const itemId = await resolveDealerDetailItem()
-    const termId = await resolveDueOnReceiptTermId()
+  const failed = (error: string): AttachResult => ({ ...base, ok: false, outcome: 'error', invoiceStatus: 'failed', dealership, error })
 
-    // ── 3. Recovery / "already on a live invoice?" scan (before writing) ───
-    const warnings: string[] = []
-    if (stock) {
-      const invoices = await listInvoicesForCustomer(dealership.qbCustomerId)
-      const scanList = invoices.slice(0, RECOVERY_SCAN_LIMIT)
-      if (invoices.length > RECOVERY_SCAN_LIMIT) {
-        warnings.push(`Checked the ${RECOVERY_SCAN_LIMIT} most recent invoices for an existing #${stock} line`)
-      }
-      const views: InvoiceLineView[] = []
-      for (const inv of scanList) {
-        views.push({ id: inv.id, docNumber: inv.docNumber, descriptions: await getInvoiceLineDescriptions(inv.id) })
-      }
-      const existingInvoice = findStockLineInvoice(stock, views)
-      if (existingInvoice) {
-        // Line already exists in QB — link to it, never write again.
-        await persistLink({ order, dealer, stock, v, rate, invoiceNumber: existingInvoice.docNumber, approvedBy: input.approvedBy ?? null, env, recovered: true, existingScan })
-        await appendOrderNote(sid, `Invoice: ${existingInvoice.docNumber ?? existingInvoice.id} (recovered ${today()})`)
-        logger.info(APP, 'attach.recovered', { sid, dealer: dealership.name, invoice: existingInvoice.docNumber })
-        return {
-          ...base, ok: true, outcome: 'recovered', action: 'recovered', invoiceStatus: 'linked',
-          invoiceNumber: existingInvoice.docNumber, invoiceId: existingInvoice.id, lineAmount: rate, dealership,
-          warnings: warnings.length ? warnings : undefined,
-        }
-      }
+  if (approval && (approval.stockNumber !== stock || approval.dealershipId !== dealer.id || approval.rate !== rate)) {
+    return failed('Job details changed. Check the dealership, stock number and price before approving again.')
+  }
+
+  // Retry the SAME queued operation (including its original approval and line
+  // history). A manual retry must never issue an independent second write.
+  if (existingScan?.qbSyncStatus === 'queued') {
+    const retry = await retryQueuedCheckIns(1, existingScan.id)
+    const result = retry.details.find(d => d.scanId === existingScan.id)
+    if (result?.result !== 'synced') return failed(result?.result === 'held'
+      ? 'This job needs review. Check the previous charge in QuickBooks before billing again.'
+      : 'The job is still queued. Check its status before retrying.')
+    return { ...base, ok: true, outcome: 'recovered', action: 'recovered', invoiceStatus: 'linked',
+      invoiceNumber: result.invoice, lineAmount: existingScan.rate ?? undefined, dealership }
+  }
+  if (existingScan?.qbSyncStatus === 'syncing' || existingScan?.status === 'checking') {
+    return failed('This job is being processed. Refresh the job before trying again.')
+  }
+  if (existingScan?.qbSyncStatus === 'needs_review' && await getLatestScanEvent(existingScan.id, 'qb_write_intent')) {
+    return failed('An earlier invoice attempt is unclear. Have a manager check the charge in QuickBooks.')
+  }
+
+  // A completed QB response is proof even when saving the final scan link failed.
+  // An interrupted write without that proof must stay on hold for reconciliation.
+  if (existingScan?.qbSyncStatus === 'writing') {
+    const receipt = (await getLatestScanEvent(existingScan.id, 'attach_written'))?.newValue as
+      { invoiceId: string; invoiceNumber: string | null } | undefined
+    if (!receipt?.invoiceId) return failed('An invoice attempt is still unconfirmed. Have a manager check QuickBooks before billing.')
+    await updateScan(existingScan.id, { status: 'approved', qbSyncStatus: 'synced', qbInvoiceNumber: receipt.invoiceNumber, qbSyncedAt: new Date() })
+    await logScanEvent({ scanId: existingScan.id, eventType: 'invoice_recovered', actor: input.approvedBy, newValue: receipt })
+    return { ...base, ...receipt, ok: true, outcome: 'recovered', action: 'recovered', invoiceStatus: 'linked', lineAmount: rate, dealership }
+  }
+
+  const attempt = await createScan({ stockNumber: stock, dealershipId: dealer.id, stockSource: 'manual_attach' })
+  const scan = existingScan ?? attempt
+  const claim = await claimScanForStockCheck({ scanId: attempt.id, stockKey: canonicalStockKey(stock) })
+  if (claim.kind !== 'claimed') {
+    await updateScan(attempt.id, { status: 'duplicate_skipped' })
+    return failed('This stock number is being checked. Refresh the job before trying again.')
+  }
+  let started = false
+  try {
+    // Re-read inside the claim. A previous tap may have completed while this one waited.
+    const current = await getScanByServiceOrderId(sid)
+    if (current?.id !== existingScan?.id || current?.qbSyncStatus !== existingScan?.qbSyncStatus) {
+      return failed('The invoice status changed. Refresh the job.')
+    }
+    const appendable = await findAppendableInvoice(dealership.qbCustomerId)
+    const repeat = await findStockRepeat(stock, scan.id)
+    if (existingScan?.qbSyncStatus === 'needs_review' && !repeat) {
+      return failed('This invoice needs manual review in QuickBooks.')
+    }
+    if (repeat && !approval) {
+      return { ...base, ok: false, outcome: 'duplicate', invoiceStatus: 'pending', dealership, stockNumber: stock, lineAmount: rate, duplicate: { reason: repeat.reason } }
+    }
+    if (repeat && approval) {
+      await logScanEvent({ scanId: scan.id, eventType: 'repeat_approved', actor: approval.name,
+        newValue: { decision: 'bill', approvedByKey: approval.key, approvedByName: approval.name,
+          dealerContact: approval.dealerContact, dealershipId: dealer.id, stockKey: repeat.stockKey,
+          stockNumber: stock, serviceOrderId: sid, rate, priorEvidence: repeat.evidence, operator: input.approvedBy } })
     }
 
+    const itemId = await resolveDealerDetailItem()
+    const termId = await resolveDueOnReceiptTermId()
     // Dealer billing email: fill-only-when-blank (never overwrite); never sends.
     let billEmail: string | null = null
     try {
@@ -187,94 +219,61 @@ export async function attachInvoiceForOrder(input: AttachInput): Promise<AttachR
       logger.warn(APP, 'attach.email_reconcile_failed', { sid, error: String(err) })
     }
 
-    // ── 4. Write to QuickBooks (append to eligible open+unsent, else create) ─
-    const appendable = await findAppendableInvoice(dealership.qbCustomerId)
     const action = decideAttachAction(Boolean(appendable))
     const line = { description, amount: rate, serviceDate: today() }
+    const args = { itemId, line, billEmail, requestId: scan.id, customerId: dealership.qbCustomerId }
+    const pending = await updateScan(scan.id, {
+      serviceOrderId: sid, stockNumber: stock, dealershipId: dealer.id, rate,
+      year: v.year, make: v.make, model: v.model, color: v.color,
+      qbSyncStatus: 'writing', approvedAt: scan.approvedAt ?? new Date(), approvedBy: scan.approvedBy ?? input.approvedBy,
+    })
+    if (!pending) return failed('The dealer scan could not be saved. No invoice was written.')
+    started = true
     const written = appendable
-      ? await appendDealerLine({ invoiceId: appendable.id, itemId, line, billEmail })
-      : await createDealerInvoice({ customerId: dealership.qbCustomerId, itemId, salesTermId: termId, line, billEmail })
+      ? await appendDealerLine({ ...args, invoiceId: appendable.id, expectedSyncToken: appendable.syncToken })
+      : await createDealerInvoice({ ...args, salesTermId: termId })
 
-    // ── 5. Persist the link (second step). If THIS throws after a successful
-    //        write, a retry recovers via step 3 above — so we never double-charge.
+    const receipt = { invoiceNumber: written.invoiceNumber, invoiceId: written.invoiceId }
     try {
-      await persistLink({ order, dealer, stock, v, rate, invoiceNumber: written.invoiceNumber, qbLineId: null, approvedBy: input.approvedBy ?? null, env, recovered: false, existingScan })
+      await logScanEvent({ scanId: scan.id, eventType: 'attach_written', actor: input.approvedBy, newValue: receipt })
+      await updateScan(scan.id, { status: 'approved', qbInvoiceNumber: written.invoiceNumber, qbSyncStatus: 'synced', qbSyncedAt: new Date(), qbSyncError: null })
+      await logScanEvent({ scanId: scan.id, eventType: 'invoice_attached', actor: input.approvedBy, newValue: { invoice: written.invoiceNumber, env } })
       await appendOrderNote(sid, `Invoice: ${written.invoiceNumber ?? written.invoiceId} (${action} ${today()})`)
     } catch (linkErr) {
       logger.error(APP, 'attach.link_failed_after_write', { sid, invoice: written.invoiceNumber, error: String(linkErr) })
       return {
-        ...base, ok: false, outcome: 'written_pending_link', invoiceStatus: 'failed',
-        invoiceNumber: written.invoiceNumber, invoiceId: written.invoiceId, action, lineAmount: rate, dealership,
-        error: 'Invoice line was written in QuickBooks but linking it to the job failed. Retry to recover — it will NOT charge again.',
+        ...base, ...receipt, ok: false, outcome: 'written_pending_link', invoiceStatus: 'failed', action, lineAmount: rate, dealership,
+        error: 'Invoice written. Retry to check the link before doing anything else.',
       }
     }
-
-    logger.info(APP, 'attach.success', { sid, dealer: dealership.name, action, invoice: written.invoiceNumber, rate })
-    return {
-      ...base, ok: true, outcome: action, action, invoiceStatus: 'linked',
-      invoiceNumber: written.invoiceNumber, invoiceId: written.invoiceId, lineAmount: rate, dealership,
-      warnings: warnings.length ? warnings : undefined,
-    }
+    return { ...base, ...receipt, ok: true, outcome: action, action, invoiceStatus: 'linked', lineAmount: rate, dealership }
   } catch (err) {
     logger.error(APP, 'attach.error', { sid, error: String(err) })
-    return { ...base, ok: false, outcome: 'error', invoiceStatus: 'failed', dealership, error: String(err) }
+    return failed(started ? 'Invoice result unconfirmed. Check QuickBooks before billing again.' : 'Could not verify dealer billing. Retry before billing.')
+  } finally {
+    if (existingScan || !started) {
+      await updateScan(attempt.id, { status: existingScan && started ? 'attachment' : 'duplicate_skipped' })
+    } else {
+      // Keep even an uncertain attempt visible to the next stock lookup.
+      await updateScan(attempt.id, { status: 'approved' })
+    }
   }
-}
-
-/**
- * Persist the QB invoice linkage onto the established dealer_scans rail, bound to
- * the EXISTING Job. Reuses the Job's existing scan row (e.g. a queued check-in) if
- * there is one, else creates a scan dedicated to this attachment.
- */
-async function persistLink(a: {
-  order: { id: string }
-  dealer: { id: string }
-  stock: string | null
-  v: { year: string | null; make: string | null; model: string | null; color: string | null }
-  rate: number
-  invoiceNumber: string | null
-  qbLineId?: string | null
-  approvedBy: string | null
-  env: string
-  recovered: boolean
-  existingScan: DealerScanRow | null
-}): Promise<string> {
-  const patch: Partial<NewDealerScan> = {
-    status: 'approved',
-    stockNumber: a.stock,
-    stockSource: a.recovered ? 'recovered_attach' : 'manual_attach',
-    dealershipId: a.dealer.id,
-    year: a.v.year, make: a.v.make, model: a.v.model, color: a.v.color,
-    rate: a.rate,
-    qbInvoiceNumber: a.invoiceNumber,
-    qbLineId: a.qbLineId ?? null,
-    qbSyncStatus: 'synced',
-    qbSyncedAt: new Date(),
-    qbSyncError: null,
-    serviceOrderId: a.order.id,
-    approvedBy: a.approvedBy,
-    approvedAt: new Date(),
-    dataType: 'production',
-  }
-  const eventType = a.recovered ? 'invoice_recovered' : 'invoice_attached'
-  if (a.existingScan) {
-    await updateScan(a.existingScan.id, patch)
-    await logScanEvent({ scanId: a.existingScan.id, eventType, actor: a.approvedBy, newValue: { invoice: a.invoiceNumber, env: a.env } })
-    return a.existingScan.id
-  }
-  const row = await createScan(patch as NewDealerScan)
-  await logScanEvent({ scanId: row.id, eventType, actor: a.approvedBy, newValue: { invoice: a.invoiceNumber, env: a.env } })
-  return row.id
 }
 
 /** Read-only invoice status for a Job (for the Work Board + retry UI). */
-export async function dealerInvoiceStatusForOrder(serviceOrderId: string): Promise<{
-  status: 'none' | 'pending' | 'queued' | 'linked' | 'failed'
+export async function dealerInvoiceStatusForOrder(serviceOrderId: string, showApproval = false): Promise<{
+  status: InvoiceLinkStatus
+  repeatApproval?: { manager: string; dealerContact: string }
   invoiceNumber: string | null
 }> {
   const scan = await getScanByServiceOrderId(serviceOrderId)
   const { mapInvoiceStatus } = await import('./attach-rules')
-  return { status: mapInvoiceStatus(scan), invoiceNumber: scan?.qbInvoiceNumber ?? null }
+  const status = { status: mapInvoiceStatus(scan), invoiceNumber: scan?.qbInvoiceNumber ?? null }
+  if (!showApproval || !scan) return status
+  const approval = await getLatestScanEvent(scan.id, 'repeat_approved')
+  const contact = (approval?.newValue as { dealerContact?: unknown } | null)?.dealerContact
+  if (!approval?.actor || typeof contact !== 'string') return status
+  return { ...status, repeatApproval: { manager: approval.actor, dealerContact: contact } }
 }
 
 /**
@@ -300,7 +299,7 @@ export async function verifyInvoiceLineForOrder(serviceOrderId: string): Promise
     return { invoiceNumber: scan.qbInvoiceNumber, invoiceId: null, hasStockLine: false, matchedLine: null, lines: [] }
   }
   const lines = await getInvoiceLineDescriptions(match.id)
-  const token = scan.stockNumber ? `#${scan.stockNumber.trim().toUpperCase()}` : null
-  const matchedLine = token ? (lines.find((l) => l.toUpperCase().includes(token)) ?? null) : null
+  const key = canonicalStockKey(scan.stockNumber)
+  const matchedLine = lines.find(line => descriptionMatchesStockKey(line, key)) ?? null
   return { invoiceNumber: scan.qbInvoiceNumber, invoiceId: match.id, hasStockLine: Boolean(matchedLine), matchedLine, lines }
 }

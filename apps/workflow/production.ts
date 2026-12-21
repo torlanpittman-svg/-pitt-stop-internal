@@ -4,7 +4,7 @@
  * drop out. Cancelled Jobs never count. No separate log table.
  *
  * ONE canonical production value per Job (never a sum of two prices → double-count impossible):
- *   dealer  = dealer_scans.rate (flat, unchanged)
+ *   dealer  = flat scan rate, or the exact approved rate for prices with cents
  *   retail/unknown = retailProductionValueCents precedence:
  *     1. explicit_total_cents  (manager authoritative pre-fee/pre-tax work price)   ← manager override wins
  *     2. itemized non-generated line subtotal (manager itemized) — Σ unit price × quantity per line,
@@ -97,7 +97,14 @@ async function productionRows(from: string, to: string, tz: string): Promise<Pro
       je.explicit_total_cents AS explicit_total_cents,
       je.agreed_price_cents   AS agreed_price_cents,
       ${ITEM_LINES_SQL} AS item_lines,
-      ds.rate AS dealer_rate,
+      -- The scan column stores whole dollars. A price with cents lives in its
+      -- write intent. Keep a recorded zero for a no-charge redo.
+      COALESCE(ds.rate, (
+        SELECT (e.new_value->>'rate')::numeric FROM dealer_scan_events e
+        WHERE e.scan_id = ds.id AND e.event_type = 'qb_write_intent'
+          AND jsonb_typeof(e.new_value->'rate') = 'number'
+        ORDER BY e.created_at DESC LIMIT 1
+      )) AS dealer_rate,
       ds.id   AS scan_id,
       COALESCE(so.production_date_override, (so.completed_at AT TIME ZONE ${tz})::date)::text AS eff_date
     FROM service_orders so
