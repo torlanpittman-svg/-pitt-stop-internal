@@ -15,7 +15,7 @@ import { productionSummary, shopToday, type ProductionSummary } from '@/apps/wor
 import { finObligations, finPlaidAccounts, finSyncRuns, finTransactions } from './schema'
 import { getOperatingCash } from './db'
 import { getProvisionalSpending, type ProvisionalView } from './provisional'
-import { human, outstandingChecks, quietBills, spendVerdict, type OutstandingChecks, type QuietBill, type SpendVerdict } from './cash-checks'
+import { human, isCheckReadyForFinance, outstandingChecks, quietBills, spendVerdict, type OutstandingChecks, type QuietBill, type SpendVerdict } from './cash-checks'
 import type { SafeToSpend } from './safe-to-spend'
 import type { SyncHealth } from './sync-health'
 
@@ -174,7 +174,9 @@ export async function getDashboard(input: { s2s: SafeToSpend; health: SyncHealth
   const bankThrough = posted.reduce<string | null>((m, t) => (!m || t.txnDate > m ? t.txnDate : m), null)
 
   const outstanding = outstandingChecks(
-    written.map((c) => ({ id: c.id, checkNumber: c.checkNumber, payeeName: c.payeeName, amountCents: c.amountCents, checkDate: c.checkDate })),
+    written.flatMap((c) => isCheckReadyForFinance(c)
+      ? [{ id: c.id, checkNumber: c.checkNumber, payeeName: c.payeeName, amountCents: c.amountCents, checkDate: c.checkDate }]
+      : []),
     posted.filter((t) => t.txnClass === 'check' || t.txnClass === 'payroll' || /check/i.test(t.name ?? '')).map((t) => ({ id: t.id, date: t.txnDate, amountCents: t.amountCents })),
     today,
   )

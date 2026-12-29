@@ -9,6 +9,10 @@
  *     • Idempotent: a replay with the same idempotencyKey returns the existing check and NEVER writes QB twice.
  *     • Concurrent retries: only the request holding the write lock talks to QuickBooks.
  *
+ *   ENTER AMOUNT LATER (explicit manager choice): same gates, resolved payee, reserved number and
+ *     stored account mapping. No Purchase until the manager confirms paper and supplies the amount.
+ *     Only the original shop-printer job can print. Recording the amount never prints another copy.
+ *
  *   PRINT is a SEPARATE event, and "sent to the printer" is NOT "paper came out":
  *     queueCheckPrint  → at most ONE active job per check (no double print from a double tap)
  *     applyBridgeResult→ the bridge reports it SUBMITTED the job (or failed) — check becomes 'submitted'
@@ -23,18 +27,18 @@ import { createHash } from 'node:crypto'
 import { getValidAccessToken } from '@/apps/quickbooks/connection'
 import { getCheckConfig, bankForCategory, checkConfigReadiness, type CheckConfig } from './config'
 import { categoryDef, categoryEntity, type CheckCategoryKey, type CheckView } from './types'
-import { resolvePayee, isPayeeType, type PayeeType } from './payee'
+import { resolvePayee, normalizePayeeName, isPayeeType, type PayeeType } from './payee'
 import { reserveNextNumber, releaseIfLast } from './numbering'
 import { createCheckInQB, findChecksByDocNumber, decideRecovery } from './qb-check'
 import {
-  insertCheck, getCheckByIdempotencyKey, getCheckRow, markRecorded, markQbFailed, acquireQbWriteLock,
+  insertCheck, setHandwrittenAmount, confirmDeferredPrint, getCheckByIdempotencyKey, getCheckRow, markRecorded, markQbFailed, acquireQbWriteLock,
   setPrintStatus, logCheckEvent, toView, getCheckView,
 } from './db'
 import {
   enqueuePrintJob, claimSpecimenSlot, releaseSpecimenSlot, latestSpecimenJob, SPECIMEN_COOLDOWN_MINUTES, getJob, transitionJob, noteUncertainJob, activeJobForCheck, expireStaleJobs, isUncertain,
   CLAIM_UNCERTAIN_AFTER_SECONDS, type PrintJobRow,
 } from './print-queue'
-import { buildCheckPayload, buildFields, testValues, specimenValues, PAGE_WIDTH_IN, PAGE_HEIGHT_IN, type CheckPrintPayload } from './render'
+import { buildCheckPayload, checkValues, buildFields, testValues, specimenValues, PAGE_WIDTH_IN, PAGE_HEIGHT_IN, type CheckPrintPayload } from './render'
 import { assembleCheckTemplate, resolveDeferredMicr, resolveSpecimenMicr } from './template-server'
 import { micrReadiness, specimenReadiness } from './micr'
 import { renderCheckPdf } from './pdf'
@@ -51,7 +55,8 @@ export interface WriteCheckInput {
   vendorId?: string | null        // explicit payee pick from the review screen (QuickBooks id; verified)
   payeeType?: PayeeType | null     // which QuickBooks list vendorId belongs to (Vendor/Employee/Customer)
   allowCreateVendor?: boolean      // manager confirmed "create new vendor" (only when nothing has the name)
-  amountCents: number
+  amountCents: number | null
+  amountDeferred?: boolean
   memo?: string | null
   category: CheckCategoryKey
   linkedJobId?: string | null
@@ -64,10 +69,21 @@ export class CheckValidationError extends Error {
   constructor(message: string, public code: string) { super(message); this.name = 'CheckValidationError' }
 }
 
+function validateAmount(cents: unknown): asserts cents is number {
+  if (typeof cents !== 'number' || !Number.isInteger(cents) || cents <= 0) throw new CheckValidationError('Amount must be greater than $0.00.', 'amount_invalid')
+  if (cents > 100_000_00) throw new CheckValidationError('Amount exceeds the $100,000 safety limit for a single check.', 'amount_too_large')
+}
+
 function validate(input: WriteCheckInput): void {
   if (!input.payeeName?.trim()) throw new CheckValidationError('Payee is required.', 'payee_required')
-  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) throw new CheckValidationError('Amount must be greater than $0.00.', 'amount_invalid')
-  if (input.amountCents > 100_000_00) throw new CheckValidationError('Amount exceeds the $100,000 safety limit for a single check.', 'amount_too_large')
+  if (input.amountDeferred === true) {
+    if (input.amountCents !== null) throw new CheckValidationError('Clear the amount to enter it later.', 'amount_invalid')
+    if ((input.linkedJobId && input.category !== 'customer_job') || (input.linkedVehicleId && input.category !== 'auto_sales')) {
+      throw new CheckValidationError('The selected vehicle does not match this category.', 'link_invalid')
+    }
+  } else {
+    validateAmount(input.amountCents)
+  }
   if (!categoryDef(input.category)) throw new CheckValidationError('Unknown category.', 'category_invalid')
   if (!input.idempotencyKey?.trim()) throw new CheckValidationError('Missing idempotency key.', 'idempotency_required')
   if (input.checkDate && !/^\d{4}-\d{2}-\d{2}$/.test(input.checkDate.trim())) throw new CheckValidationError('Check date must be YYYY-MM-DD.', 'date_invalid')
@@ -101,18 +117,22 @@ export async function assertCheckRealm(cfg: Pick<CheckConfig, 'qboRealmId'>): Pr
 }
 
 /**
- * Create + record a check. See failure-state model above. Returns the check view plus whether QB
- * recording succeeded so the caller only invokes printing after a real recording.
+ * Create a check and either record it immediately or reserve it awaiting a handwritten amount.
+ * The persisted check state determines whether the original may go to the shop printer.
  */
 export async function createAndRecordCheck(input: WriteCheckInput, actor: Actor): Promise<{ check: CheckView; recorded: boolean; error?: string }> {
   validate(input)
 
   // Idempotent replay — never double-write QuickBooks or reserve a second number.
-  const existing = await getCheckByIdempotencyKey(input.idempotencyKey)
-  if (existing) {
+  const replayResult = async (row: StoredCheck) => {
+    if (row.amountDeferred !== (input.amountDeferred === true)) {
+      throw new CheckValidationError('This request already reserved a different type of check. Check history before continuing.', 'intent_conflict')
+    }
     const cfg = await getCheckConfig()
-    return { check: toView(existing, cfg.banks[existing.bankKey as BankKey]?.label ?? existing.bankKey), recorded: existing.qbStatus === 'recorded', error: existing.qbError ?? undefined }
+    return { check: toView(row, cfg.banks[row.bankKey as BankKey]?.label ?? row.bankKey), recorded: row.qbStatus === 'recorded', error: row.qbError ?? undefined }
   }
+  const existing = await getCheckByIdempotencyKey(input.idempotencyKey)
+  if (existing) return replayResult(existing)
 
   const cfg = await getCheckConfig()
   const readiness = checkConfigReadiness(cfg)
@@ -125,6 +145,9 @@ export async function createAndRecordCheck(input: WriteCheckInput, actor: Actor)
   if (micrBlocksRealChecks(cfg)) throw new CheckValidationError('The MICR line is not ready (bank numbers, font, or the MICR switch), so a negotiable check cannot be printed. Nothing was recorded.', 'micr_not_ready')
 
   const entity = categoryEntity(input.category)
+  if (input.amountDeferred && cfg.templateMode === 'blank_full' && entity !== 'operating') {
+    throw new CheckValidationError('The shop printer uses the operating account. Enter amount later is unavailable for Auto Sales on blank stock.', 'bank_mismatch')
+  }
   const bank = bankForCategory(cfg, input.category)
   if (!bank.qboAccountId) throw new CheckValidationError(`No bank account configured for ${entity === 'auto_sales' ? 'Auto Sales' : 'operating'} checks.`, 'bank_not_configured')
   const expenseAccountId = cfg.categoryAccounts[input.category]
@@ -137,6 +160,10 @@ export async function createAndRecordCheck(input: WriteCheckInput, actor: Actor)
   // a check number. Searches Vendors, Employees and Customers; creates a Vendor only when none has the name.
   const payee = await resolvePayee(input.payeeName, { payeeId: input.vendorId ?? null, payeeType: input.payeeType ?? null, allowCreate: !!input.allowCreateVendor })
 
+  if (input.amountDeferred && normalizePayeeName(payee.displayName) !== normalizePayeeName(input.payeeName)) {
+    throw new CheckValidationError('The selected payee changed. Go back and review the name.', 'payee_mismatch')
+  }
+
   const checkDate = input.checkDate?.trim() || businessDate()
   const checkNumber = await reserveNextNumber(bank.key as BankKey)
 
@@ -147,7 +174,7 @@ export async function createAndRecordCheck(input: WriteCheckInput, actor: Actor)
     checkId = await insertCheck({
       checkNumber, bankKey: bank.key as BankKey, bankQboAccountId: bank.qboAccountId,
       payeeName: payee.displayName || input.payeeName.trim(), payeeQboVendorId: payee.id, payeeQboEntityType: payee.type,
-      amountCents: input.amountCents, memo: input.memo?.trim() || null,
+      amountCents: input.amountCents, amountDeferred: input.amountDeferred === true, realmId, memo: input.memo?.trim() || null,
       category: input.category, expenseQboAccountId: expenseAccountId, entity,
       linkedJobId: input.linkedJobId ?? null, linkedVehicleId: input.linkedVehicleId ?? null,
       checkDate, idempotencyKey: input.idempotencyKey, actorKey: actor.key, actorName: actor.name,
@@ -156,10 +183,13 @@ export async function createAndRecordCheck(input: WriteCheckInput, actor: Actor)
     // Insert failed (e.g. a concurrent request already used this number/key) — release the number.
     await releaseIfLast(bank.key as BankKey, checkNumber).catch(() => {})
     const replay = await getCheckByIdempotencyKey(input.idempotencyKey)
-    if (replay) { const c = await getCheckConfig(); return { check: toView(replay, c.banks[replay.bankKey as BankKey]?.label ?? replay.bankKey), recorded: replay.qbStatus === 'recorded', error: replay.qbError ?? undefined } }
+    if (replay) return replayResult(replay)
     throw e
   }
-  await logCheckEvent(checkId, 'created', actor.name, { checkNumber, amountCents: input.amountCents, payee: payee.displayName, payeeType: payee.type, category: input.category, bank: bank.key })
+  await logCheckEvent(checkId, 'created', actor.name, { checkNumber, amountDeferred: input.amountDeferred === true, amountCents: input.amountCents, payee: payee.displayName, payeeType: payee.type, category: input.category, bank: bank.key })
+
+  // Validation requires an explicit opt-in for null. Never substitute zero or post a placeholder.
+  if (input.amountCents === null) return { check: (await getCheckView(checkId))!, recorded: false }
 
   const recordResult = await attemptQbWrite(checkId, {
     bankAccountId: bank.qboAccountId, expenseAccountId, vendorId: payee.id, payeeType: payee.type,
@@ -224,17 +254,42 @@ async function attemptQbWrite(checkId: string, args: QbWriteArgs, actor: Actor):
   }
 }
 
+// Commit the first amount before talking to QuickBooks. A timeout never loses the amount,
+// permits editing it, or requires another print. Concurrent identical requests share the QB lock.
+export async function finalizeCheckAmount(id: string, cents: unknown, actor: Actor) {
+  validateAmount(cents)
+  const row = await getCheckRow(id)
+  if (!row) throw new CheckValidationError('Check not found.', 'not_found')
+  if (!row.amountDeferred || row.qbStatus === 'voided') throw new CheckValidationError('This check does not accept a handwritten amount.', 'not_deferred')
+  if (row.printStatus !== 'printed') throw new CheckValidationError('Confirm the paper check printed before entering the amount.', 'print_unconfirmed')
+  if (row.amountCents === null) {
+    const cfg = await getCheckConfig()
+    if (!cfg.liveEnabled) throw new CheckValidationError('Live check recording is not enabled.', 'live_not_enabled')
+    if (!row.realmId || row.realmId !== cfg.qboRealmId) throw new CheckValidationError('This check belongs to a different QuickBooks company.', 'realm_mismatch')
+  }
+  if (row.amountCents !== null || !(await setHandwrittenAmount(id, cents, actor.name))) {
+    const current = await getCheckRow(id)
+    if (current?.amountCents == null) throw new CheckValidationError('Check the original print status before entering an amount.', 'print_unconfirmed')
+    if (current.amountCents !== cents) throw new CheckValidationError('An amount is already saved. Refresh to see it. No change was made.', 'amount_conflict')
+  }
+  return retryQbWrite(id, actor)
+}
+
 /** Retry the QuickBooks write for a check that is not recorded yet (same row, same number, same account
  *  mapping it was created with; lock + adoption make it safe under concurrent retries). */
 export async function retryQbWrite(checkId: string, actor: Actor): Promise<{ recorded: boolean; error?: string }> {
   const row = await getCheckRow(checkId)
   if (!row) throw new CheckValidationError('Check not found.', 'not_found')
   if (row.qboTxnId) return { recorded: true }
+  if (row.amountCents === null || row.qbStatus === 'awaiting_amount') throw new CheckValidationError('Enter the amount written on this check first.', 'amount_required')
+  if (row.amountDeferred && row.printStatus !== 'printed') throw new CheckValidationError('Confirm the check printed first.', 'print_unconfirmed')
   if (!row.payeeQboVendorId) throw new CheckValidationError('This check has no resolved payee — start a new check.', 'vendor_missing')
   const cfg = await getCheckConfig()
   if (!cfg.liveEnabled) throw new CheckValidationError('Live check recording is not enabled.', 'live_not_enabled')
-  if (micrBlocksRealChecks(cfg)) throw new CheckValidationError('The MICR line is not ready, so this check cannot be printed as a negotiable item. Nothing was recorded.', 'micr_not_ready')
+  // An already handwritten check needs accounting even if the printer is now offline.
+  if (!row.amountDeferred && micrBlocksRealChecks(cfg)) throw new CheckValidationError('The MICR line is not ready, so this check cannot be printed as a negotiable item. Nothing was recorded.', 'micr_not_ready')
   const realmId = await assertCheckRealm(cfg)
+  if (row.amountDeferred && row.realmId !== realmId) throw new CheckValidationError('This check belongs to a different QuickBooks company.', 'realm_mismatch')
   return attemptQbWrite(checkId, {
     bankAccountId: row.bankQboAccountId, expenseAccountId: row.expenseQboAccountId, vendorId: row.payeeQboVendorId,
     payeeType: isPayeeType(row.payeeQboEntityType) ? row.payeeQboEntityType : 'Vendor',
@@ -250,6 +305,7 @@ export async function retryQbWrite(checkId: string, actor: Actor): Promise<{ rec
 export async function recordPrintResult(checkId: string, success: boolean, actor: Actor, opts: { reprint?: boolean } = {}): Promise<CheckView> {
   const row = await getCheckRow(checkId)
   if (!row) throw new CheckValidationError('Check not found.', 'not_found')
+  if (row.amountDeferred) throw new CheckValidationError('Use the original shop printer job for this check.', 'deferred_print_only')
   if (row.qbStatus !== 'recorded') throw new CheckValidationError('This check is not recorded in QuickBooks yet — resolve the accounting record before printing.', 'not_recorded')
   if (await activeJobForCheck(checkId)) throw new CheckValidationError('A shop-printer job for this check is still open — confirm or cancel it first.', 'print_in_progress')
   // On blank stock only the shop-printer PDF carries the MICR line; a browser printout is not a
@@ -270,10 +326,38 @@ async function applyPrintOutcome(checkId: string, success: boolean, actorName: s
   return toView(updated!, cfg.banks[updated!.bankKey as BankKey]?.label ?? updated!.bankKey)
 }
 
+type StoredCheck = NonNullable<Awaited<ReturnType<typeof getCheckRow>>>
+
+function awaitingAmount(row: StoredCheck): boolean {
+  return row.amountDeferred && row.qbStatus === 'awaiting_amount' && row.amountCents === null && !row.qboTxnId
+}
+
+// The ordinary path checks number conflicts when posting to QB. Here we have to do a read-only
+// check before releasing the original to the printer, even when the reservation is days old.
+async function assertDeferredOriginal(row: StoredCheck, cfg: CheckConfig) {
+  if (!awaitingAmount(row) || row.printedAt || row.printStatus === 'printed') {
+    throw new CheckValidationError('A check with a handwritten amount cannot be reprinted.', 'already_printed')
+  }
+  if (!cfg.liveEnabled || !cfg.enabled) throw new CheckValidationError('Live checks are disabled.', 'live_not_enabled')
+  if ((cfg.templateMode === 'blank_full' && row.bankKey !== 'operating') ||
+      cfg.banks[row.bankKey as BankKey]?.qboAccountId !== row.bankQboAccountId) {
+    throw new CheckValidationError('The bank setup changed. Verify this check before printing.', 'bank_mismatch')
+  }
+  // Avoid copying an upstream error body into a printer job or bridge response.
+  const realmId = await assertCheckRealm(cfg).catch(() => null)
+  if (!realmId || row.realmId !== realmId) throw new CheckValidationError('Could not verify the original QuickBooks company. Check the connection before printing.', 'realm_mismatch')
+  const matches = await findChecksByDocNumber(String(row.checkNumber)).catch(() => {
+    throw new CheckValidationError('Could not verify the check number in QuickBooks. Try again before printing.', 'number_lookup_failed')
+  })
+  if (matches.some(m => !m.bankAccountId || m.bankAccountId === row.bankQboAccountId)) {
+    throw new CheckValidationError('QuickBooks already has a check with this number. Resolve it before printing.', 'number_conflict')
+  }
+}
+
 /**
  * Enqueue a check onto the cloud print queue for the always-on Pitt Stop print bridge (production path;
  * the manager's phone never talks to the printer directly).
- *   • requires a QuickBooks-recorded check and a ready MICR line (never queues a non-negotiable "check");
+ *   • requires a recorded check or explicit deferred original and a ready MICR line (never queues a non-negotiable "check");
  *   • refuses while the check already has an open job (queued / at the printer / awaiting confirmation);
  *   • refuses a second ORIGINAL once a print is confirmed — another copy must be an explicit `reprint`.
  * Never creates or alters any QuickBooks transaction.
@@ -281,7 +365,8 @@ async function applyPrintOutcome(checkId: string, success: boolean, actorName: s
 export async function queueCheckPrint(checkId: string, actor: Actor, opts: { reprint?: boolean } = {}): Promise<{ jobId: string }> {
   const row = await getCheckRow(checkId)
   if (!row) throw new CheckValidationError('Check not found.', 'not_found')
-  if (row.qbStatus !== 'recorded') throw new CheckValidationError('This check is not recorded in QuickBooks yet — resolve the accounting record before printing.', 'not_recorded')
+  if (row.amountDeferred && (opts.reprint || row.printStatus === 'printed')) throw new CheckValidationError('A check with a handwritten amount cannot be reprinted.', 'already_printed')
+  if (!row.amountDeferred && row.qbStatus !== 'recorded') throw new CheckValidationError('This check is not recorded in QuickBooks yet — resolve the accounting record before printing.', 'not_recorded')
   const cfg = await getCheckConfig()
   if (micrBlocksRealChecks(cfg)) throw new CheckValidationError('The MICR line is not ready, so this check cannot be printed as a negotiable item.', 'micr_not_ready')
   await reconcileExpiredJobs()
@@ -291,7 +376,8 @@ export async function queueCheckPrint(checkId: string, actor: Actor, opts: { rep
   if (alreadyPrinted && !opts.reprint) throw new CheckValidationError('This check has already been printed. Use Reprint only if the original was destroyed or never came out.', 'already_printed')
   const kind = alreadyPrinted ? 'reprint' : 'check'
 
-  const view = (await getCheckView(checkId))!
+  if (row.amountDeferred) await assertDeferredOriginal(row, cfg)
+  const view = toView(row, cfg.banks[row.bankKey as BankKey].label)
   const template = assembleCheckTemplate(cfg, cfg.layout, { test: false, checkNumber: view.checkNumber })
   const payload = buildCheckPayload(view, cfg.layout, template)
   const job = await enqueuePrintJob({ checkId, kind, payload, createdBy: actor.name })
@@ -361,7 +447,7 @@ export async function reconcileExpiredJobs(): Promise<number> {
 
 /**
  * Turn a just-claimed job into the PDF the bridge will print — or refuse. A REAL check is re-validated at
- * this last moment: it must still be recorded in QuickBooks and its MICR line must resolve to real E-13B.
+ * this last moment: recorded or an explicit deferred original, with a valid MICR line on blank stock.
  * If not, the job is FAILED and nothing is sent: a real check never prints with a placeholder MICR line.
  */
 export async function renderClaimedJob(job: PrintJobRow): Promise<{ pdf: Buffer } | { refused: string }> {
@@ -378,9 +464,21 @@ export async function renderClaimedJob(job: PrintJobRow): Promise<{ pdf: Buffer 
     const payload = job.payload as unknown as CheckPrintPayload
     if (job.checkId) {
       const row = await getCheckRow(job.checkId)
-      if (!row || row.qbStatus !== 'recorded') return refuse('check is not recorded in QuickBooks')
-      // SECRET-SAFETY: the real routing/account MICR line is built HERE (server-only env), never stored.
+      if (!row || (!row.amountDeferred && row.qbStatus !== 'recorded')) return refuse('check is not recorded in QuickBooks')
+      if (row.amountDeferred !== (payload.amountDeferred === true)) return refuse('check print mode changed')
       const cfg = await getCheckConfig()
+      if (row.amountDeferred) {
+        if (job.kind !== 'check' || job.status !== 'claimed') return refuse('original print required')
+        await assertDeferredOriginal(row, cfg)
+        // A stale, swapped or partially populated payload must not produce an open check.
+        const expected = checkValues(row)
+        if (!row.payeeName.trim() || payload.fields.length !== Object.keys(expected).length ||
+            !Object.entries(expected).every(([key, value]) => payload.fields.some(f => f.key === key && f.value === value)) ||
+            (cfg.templateMode === 'blank_full' ? payload.template?.micr?.deferCheckNumber !== row.checkNumber : !!payload.template)) {
+          return refuse('deferred check does not match the original reservation')
+        }
+      }
+      // SECRET-SAFETY: the real routing/account MICR line is built HERE (server-only env), never stored.
       if (cfg.templateMode !== 'preprinted') {
         const resolved = resolveDeferredMicr(payload.template ?? null, cfg)
         if (resolved?.micr?.mode !== 'e13b' || !resolved.micr.cells?.length) return refuse('MICR line is not ready — refusing to print a non-negotiable check')
@@ -426,7 +524,7 @@ export async function applyBridgeResult(jobId: string, outcome: BridgeOutcome, e
   if (!moved) return { ok: true, applied: false } // already reported/resolved
   if (job.checkId) {
     const row = await getCheckRow(job.checkId)
-    if (row && row.qbStatus === 'recorded') {
+    if (row && (row.qbStatus === 'recorded' || awaitingAmount(row))) {
       if (outcome === 'submitted') {
         if (row.printStatus !== 'printed') await setPrintStatus(job.checkId, 'submitted')
         await logCheckEvent(job.checkId, 'print_submitted', 'print-bridge', { jobId })
@@ -473,6 +571,10 @@ export async function resolvePrintJob(checkId: string, jobId: string, outcome: M
     throw new CheckValidationError(`The printer is still working on this job. If nothing has printed after ${Math.round(CLAIM_UNCERTAIN_AFTER_SECONDS / 60)} minutes you can settle it here.`, 'print_in_progress')
   }
   if (outcome === 'printed') {
+    if ((job.payload as CheckPrintPayload)?.amountDeferred) {
+      if (!(await confirmDeferredPrint(checkId, jobId, actor.name))) throw stale
+      return (await getCheckView(checkId))!
+    }
     if (!(await transitionJob(jobId, ['submitted', 'claimed', 'stuck'], 'printed'))) throw stale
     await logCheckEvent(checkId, 'print_confirmed', actor.name, { jobId })
     return applyPrintOutcome(checkId, true, actor.name, { reprint: job.kind === 'reprint', jobId })
@@ -487,5 +589,6 @@ export async function resolvePrintJob(checkId: string, jobId: string, outcome: M
 export async function assertPrintable(checkId: string): Promise<void> {
   const row = await getCheckRow(checkId)
   if (!row) throw new CheckValidationError('Check not found.', 'not_found')
+  if (row.amountDeferred) throw new CheckValidationError('Use the original shop printer job for this check.', 'deferred_print_only')
   if (row.qbStatus !== 'recorded') throw new CheckValidationError('Check is not recorded in QuickBooks yet.', 'not_recorded')
 }

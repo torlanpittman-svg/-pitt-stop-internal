@@ -1,6 +1,6 @@
 'use client'
 /**
- * Shop-printer controls for ONE recorded check — the single place a check is sent, watched, and settled.
+ * Shop-printer controls for ONE check — the single place a check is sent, watched, and settled.
  *
  * "Sent to the printer" is not proof that paper came out, so the flow is:
  *   send → waiting → printing → SENT (manager looks at the printer) → confirmed printed | not printed.
@@ -14,9 +14,10 @@ interface Job { id: string; kind: string; status: string; uncertain?: boolean; e
 interface Bridge { online: boolean; unknown?: boolean; bridges: { bridgeId: string; lastSeenAt: string }[] }
 const ACTIVE = ['queued', 'claimed', 'submitted', 'stuck']
 
-export default function CheckPrintPanel(props: { checkId: string; checkNumber: number; printStatus: string }) {
+export default function CheckPrintPanel(props: { checkId: string; checkNumber: number; printStatus: string; amountDeferred?: boolean }) {
   const router = useRouter()
   const [jobs, setJobs] = useState<Job[] | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [printStatus, setPrintStatus] = useState(props.printStatus)
   const [bridge, setBridge] = useState<Bridge | null>(null)
   const [busy, setBusy] = useState(false)
@@ -28,8 +29,12 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
   const load = useCallback(async () => {
     try {
       const res = await fetch(`/api/checks/${props.checkId}/jobs`, { cache: 'no-store' })
-      if (res.ok) setJobs(((await res.json()).jobs ?? []) as Job[])
-    } catch { /* keep last known state; next poll retries */ }
+      if (!res.ok) throw new Error()
+      const data = await res.json()
+      if (!Array.isArray(data.jobs)) throw new Error()
+      setJobs(data.jobs)
+      setLoadFailed(false)
+    } catch { setLoadFailed(true) }
   }, [props.checkId])
   const loadBridge = useCallback(async () => {
     try { const res = await fetch('/api/checks/bridge-status', { cache: 'no-store' }); if (res.ok) setBridge(await res.json()) } catch { /* ignore */ }
@@ -56,7 +61,12 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
       if (data.check?.printStatus) setPrintStatus(data.check.printStatus)
       await load(); router.refresh()
       return true
-    } catch (e) { setError(String((e as Error).message)); return false } finally { setBusy(false) }
+    } catch {
+      setError('Could not confirm the result. Check the printer status before trying again.')
+      await load()
+      router.refresh()
+      return false
+    } finally { setBusy(false) }
   }
   const send = (reprint: boolean) => post('queue-print', { reprint }).then((ok) => { if (ok) setReprintOk(false) })
   const settle = (outcome: 'printed' | 'not_printed' | 'cleared' | 'cancel') => active && post('confirm-print', { jobId: active.id, outcome })
@@ -72,7 +82,9 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
         </p>
       )}
 
-      {jobs === null && <p className="text-center text-sm text-neutral-500">Checking printer status…</p>}
+      {loadFailed ? (
+        <button className={`${btn} border border-neutral-400`} disabled={busy} onClick={load}>Couldn’t check printer status. Try again</button>
+      ) : jobs === null && <p className="text-center text-sm text-neutral-500">Checking printer status…</p>}
 
       {active?.status === 'queued' && (
         <div className="space-y-2 rounded-xl border border-neutral-300 p-3">
@@ -89,7 +101,9 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
       {active && (active.status === 'submitted' || active.uncertain) && (
         <div className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3 text-amber-950">
           <p className="font-semibold">{active.status === 'submitted' ? `Check #${n} was sent to the printer.` : `The printer never reported back for check #${n}.`}</p>
-          <p className="text-sm">Look at the printer. Did the check come out complete and readable?</p>
+          <p className="text-sm">{props.amountDeferred
+            ? 'Did the correct check come out with both amount fields blank?'
+            : 'Look at the printer. Did the check come out complete and readable?'}</p>
           {active.error && <p className="text-xs">{active.error}</p>}
           <button disabled={busy} onClick={() => settle('printed')} className={`${btn} bg-emerald-600 text-white`}>Yes — the check printed</button>
           <button disabled={busy} onClick={() => settle('not_printed')} className={`${btn} border border-amber-500 bg-white`}>No — the check didn’t come out</button>
@@ -113,12 +127,14 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
         </div>
       )}
 
-      {jobs !== null && !active && (
+      {jobs !== null && !active && !loadFailed && (
         <>
           {latest && ['failed', 'expired', 'canceled'].includes(latest.status) && printStatus !== 'printed' && (
             <p className="rounded-lg bg-red-50 p-2 text-sm text-red-700">Last attempt did not print{latest.error ? `: ${latest.error}` : '.'}</p>
           )}
-          {printStatus === 'printed' ? (
+          {props.amountDeferred && (printStatus === 'printed' || latest?.status === 'printed') ? (
+            <a href={`/checks/${props.checkId}`} className={`${btn} block bg-blue-700 text-center text-white`}>Enter amount for check #{n}</a>
+          ) : printStatus === 'printed' ? (
             <div className="space-y-2">
               <p className="text-center text-sm font-medium text-emerald-700">Check #{n} printed ✓ (confirmed)</p>
               <label className="flex items-start gap-2 text-sm text-neutral-700">
@@ -128,7 +144,9 @@ export default function CheckPrintPanel(props: { checkId: string; checkNumber: n
               <button disabled={busy || !reprintOk} onClick={() => send(true)} className={`${btn} border border-neutral-400 text-sm`}>Reprint check #{n}</button>
             </div>
           ) : (
-            <button disabled={busy} onClick={() => send(false)} className={`${btn} bg-neutral-900 text-lg text-white`}>{busy ? 'Sending…' : `Send Check #${n} to Shop Printer`}</button>
+            <button disabled={busy} onClick={() => send(false)} className={`${btn} bg-neutral-900 px-3 text-lg text-white`}>
+              {busy ? 'Sending…' : props.amountDeferred ? `Send check #${n} without amount to shop printer` : `Send Check #${n} to Shop Printer`}
+            </button>
           )}
         </>
       )}

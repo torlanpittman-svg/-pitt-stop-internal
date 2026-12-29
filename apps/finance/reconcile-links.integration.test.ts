@@ -64,6 +64,31 @@ beforeEach(async () => {
 afterAll(async () => { await client.close() })
 
 describe('confirmed matches are persisted, exclusive and audited', () => {
+  it('ignores printed checks awaiting an amount or QuickBooks, then matches the recorded one', async () => {
+    const deferred = {
+      bankKey: 'operating', bankQboAccountId: '31', payeeName: 'Sample painter', category: 'customer_job',
+      expenseQboAccountId: '16', checkDate: '2026-11-12', amountDeferred: true, printStatus: 'printed',
+      payeeQboVendorId: '19', realmId: 'test-realm',
+    }
+    const [blank, failed, recorded] = await db.insert(base.checks).values([
+      { ...deferred, checkNumber: 8101, amountCents: null, qbStatus: 'awaiting_amount', idempotencyKey: 'blank' },
+      { ...deferred, checkNumber: 8102, amountCents: 8600, qbStatus: 'failed', idempotencyKey: 'failed', category: 'owner_personal' },
+      { ...deferred, checkNumber: 8103, amountCents: 9400, qbStatus: 'recorded', qboTxnId: '402', idempotencyKey: 'recorded' },
+    ]).returning()
+    const t = await txn('CHECK 8102', 8600, TODAY, 'check')
+    const o = await owner()
+    expect(o.coverage.find((c) => c.key === 'checks')?.detail).toContain('1 in this window')
+    expect(o.cashMovements.some((m) => m.txnClass === 'people_checks')).toBe(false)
+    expect(o.suggestions.some((s) => s.kind === 'check_txn')).toBe(false)
+    expect(o.ledger.countedOnceCents).toBe(8600 + 9400)
+    for (const c of [blank, failed]) {
+      expect((await decideLink({ kind: 'check_txn', aId: c.id, bId: t, status: 'confirmed', actor: 'admin' })).ok).toBe(false)
+    }
+    expect(await liveLinks()).toHaveLength(0)
+    const cleared = await txn('CHECK 8103', 9400, TODAY, 'check')
+    expect((await decideLink({ kind: 'check_txn', aId: recorded.id, bId: cleared, status: 'confirmed', actor: 'admin' })).ok).toBe(true)
+    expect((await owner()).ledger.countedOnceCents).toBe(8600 + 9400)
+  })
   it('a suggestion is confirmed once, survives a reload, and is not suggested again', async () => {
     const r = await receipt({ invoiceNumber: 'INV-77' })
     const q = await qbPurchase('501', 8021, '2026-11-14', 'Tesla', { privateNote: 'INV-77 seat foam' })

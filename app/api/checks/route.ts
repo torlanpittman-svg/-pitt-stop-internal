@@ -2,7 +2,7 @@
  * /api/checks
  *   GET  — recent checks (manager-only). No sensitive bank data (only a QBO account reference is stored).
  *   POST — create + record a check in QuickBooks (the money mutation). Idempotent via idempotencyKey.
- *          Returns { recorded } so the client only proceeds to print after a real QB recording.
+ *          Explicit amountDeferred + null reserves a number only. No Purchase until /amount.
  *
  * Manager-gated (Darryl/Tony/Torlan/Bart/Thomas) — never ordinary employees. Node runtime (QB client uses node:crypto).
  */
@@ -29,12 +29,19 @@ export async function POST(req: Request) {
   let body: Partial<WriteCheckInput>
   try { body = await req.json() } catch { return NextResponse.json({ error: 'invalid_json' }, { status: 400 }) }
 
+  if (!body || typeof body !== 'object' ||
+      (body.amountDeferred !== undefined && typeof body.amountDeferred !== 'boolean') ||
+      (body.amountDeferred ? body.amountCents !== null : typeof body.amountCents !== 'number')) {
+    return NextResponse.json({ error: 'amount_invalid', message: 'Enter a valid amount or choose Enter amount later.' }, { status: 400 })
+  }
+
   const input: WriteCheckInput = {
     payeeName: String(body.payeeName ?? ''),
     vendorId: body.vendorId ?? null,
     payeeType: body.payeeType ?? null,
-    allowCreateVendor: !!body.allowCreateVendor,
-    amountCents: Number(body.amountCents),
+    allowCreateVendor: body.allowCreateVendor === true,
+    amountCents: body.amountCents ?? null,
+    amountDeferred: body.amountDeferred === true,
     memo: body.memo ?? null,
     category: body.category as WriteCheckInput['category'],
     linkedJobId: body.linkedJobId ?? null,
@@ -45,7 +52,7 @@ export async function POST(req: Request) {
 
   try {
     const result = await createAndRecordCheck(input, { key: actor.key, name: actor.name })
-    return NextResponse.json({ ok: result.recorded, ...result })
+    return NextResponse.json({ ok: result.recorded || result.check.qbStatus === 'awaiting_amount', ...result })
   } catch (e) {
     // Payee outcomes — each happens BEFORE a check number is reserved or anything is written.
     if (e instanceof AmbiguousPayeeError) return NextResponse.json({ error: 'ambiguous_payee', message: e.message, matches: e.matches }, { status: 409 })

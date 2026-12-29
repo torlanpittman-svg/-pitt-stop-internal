@@ -11,7 +11,7 @@ import type { CheckTemplate } from './template'
 
 export interface RenderedField { key: string; value: string; xIn: number; yIn: number; widthIn: number; align: 'left' | 'right'; sizePt: number }
 // `watermark` is set ONLY for non-negotiable test pages (the bridge stamps a VOID watermark on the PDF).
-export interface CheckPrintPayload { pageWidthIn: number; pageHeightIn: number; fields: RenderedField[]; template?: CheckTemplate | null; watermark?: string | null }
+export interface CheckPrintPayload { amountDeferred?: boolean; pageWidthIn: number; pageHeightIn: number; fields: RenderedField[]; template?: CheckTemplate | null; watermark?: string | null }
 
 function usDate(iso: string): string {
   const [y, m, d] = (iso ?? '').slice(0, 10).split('-')
@@ -23,8 +23,8 @@ export function checkValues(view: Pick<CheckView, 'checkDate' | 'payeeName' | 'a
   return {
     date: usDate(view.checkDate),
     payee: view.payeeName,
-    amountBox: formatAmount(view.amountCents),
-    amountWords: amountToWords(view.amountCents),
+    amountBox: view.amountCents === null ? '' : formatAmount(view.amountCents),
+    amountWords: view.amountCents === null ? '' : amountToWords(view.amountCents),
     memo: view.memo ?? '',
     checkNumber: String(view.checkNumber),
   }
@@ -50,7 +50,14 @@ export function buildFields(values: Record<string, string>, layout: CheckLayout)
 
 /** Full print payload (page size + fields + optional blank-stock template) — the enqueue snapshot. */
 export function buildCheckPayload(view: CheckView, layout: CheckLayout, template?: CheckTemplate | null): CheckPrintPayload {
-  return { pageWidthIn: PAGE_WIDTH_IN, pageHeightIn: PAGE_HEIGHT_IN, fields: buildFields(checkValues(view), layout), template: template ?? null }
+  if (view.amountCents === null && !(view.amountDeferred && view.qbStatus === 'awaiting_amount')) {
+    throw new Error('Missing check amount')
+  }
+  return {
+    pageWidthIn: PAGE_WIDTH_IN, pageHeightIn: PAGE_HEIGHT_IN,
+    fields: buildFields(checkValues(view), layout), template: template ?? null,
+    ...(view.amountDeferred ? { amountDeferred: true } : {}),
+  }
 }
 
 export { buildLayout, PAGE_WIDTH_IN, PAGE_HEIGHT_IN }

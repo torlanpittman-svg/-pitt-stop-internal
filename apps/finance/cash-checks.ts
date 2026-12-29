@@ -80,6 +80,15 @@ export function quietBills(bills: BillInput[], txns: BillTxn[], today: string, f
 }
 
 // ── Checks written but not yet paid by the bank ──────────────────────────────────────────────────────
+// A deferred check can be on paper even while QuickBooks has no payment. Keep it out
+// of matching and totals until recording succeeds, including after an unsuccessful retry.
+export function isCheckReadyForFinance<T extends { amountCents: number | null; amountDeferred: boolean; qbStatus: string }>(
+  c: T,
+): c is T & { amountCents: number } {
+  return c.amountCents != null && c.qbStatus !== 'voided' && c.qbStatus !== 'awaiting_amount'
+    && (!c.amountDeferred || c.qbStatus === 'recorded')
+}
+
 export interface WrittenCheck { id: string; checkNumber: number; payeeName: string; amountCents: number; checkDate: string }
 export interface ClearedTxn { id: string; date: string; amountCents: number }
 export interface OutstandingChecks { checks: (WrittenCheck & { ageDays: number })[]; totalCents: number; oldCents: number }

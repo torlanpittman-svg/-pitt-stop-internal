@@ -6,15 +6,15 @@
  * no bank/routing secrets.
  */
 import { redirect, notFound } from 'next/navigation'
+import Link from 'next/link'
 import { managerActor } from '@/apps/checks/authz'
 import { getCheckView, checkEventHistory } from '@/apps/checks/db'
 import { resolveLinkLabel } from '@/apps/checks/links'
 import CheckDetailActions from './CheckDetailActions'
+import { checkAmountLabel } from '../check-amount'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
-
-const fmt = (cents: number) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 export default async function CheckDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const actor = await managerActor()
@@ -30,16 +30,17 @@ export default async function CheckDetailPage({ params }: { params: Promise<{ id
   ])
 
   const rows: Array<[string, React.ReactNode]> = [
-    ['Check #', <span className="font-semibold">{check.checkNumber}</span>],
+    ['Check #', <span key="number" className="font-semibold">{check.checkNumber}</span>],
     ['Date', check.checkDate],
     ['Pay to', check.payeeName],
-    ['Amount', <span className="font-bold">{fmt(check.amountCents)}</span>],
+    ['Amount', <span key="amount" className="font-bold">{checkAmountLabel(check.amountCents)}</span>],
     ['Purpose', check.memo || '—'],
     ['Category', check.categoryLabel + (check.entity === 'auto_sales' ? ' (Auto Sales — separate books)' : '')],
     ...(linkLabel ? [[check.linkedJobId ? 'Customer vehicle' : 'Auto Sales vehicle', linkLabel] as [string, React.ReactNode]] : []),
     ['Bank account', check.bankLabel],
     ['QuickBooks', check.qbStatus === 'recorded'
       ? `Recorded · Purchase ${check.qboTxnId ?? ''}${check.qboDocNumber ? ` · DocNumber #${check.qboDocNumber}` : ''}`
+      : check.qbStatus === 'awaiting_amount' ? 'Waiting for the amount'
       : check.qbStatus === 'failed' ? `Failed${check.qbError ? ` · ${check.qbError}` : ''}` : check.qbStatus],
     ['Print status', check.printStatus.replace('_', ' ') + (check.reprintCount > 0 ? ` · ${check.reprintCount} reprint(s)` : '') + (check.printedAt ? ` · ${new Date(check.printedAt).toLocaleString()}` : '')],
     ['Created by', check.actorName ?? '—'],
@@ -47,10 +48,10 @@ export default async function CheckDetailPage({ params }: { params: Promise<{ id
   ]
 
   return (
-    <div className="mx-auto min-h-screen max-w-lg bg-neutral-50 px-4 pb-16 pt-6">
+    <div className="mx-auto min-h-screen max-w-lg bg-neutral-50 px-4 pb-16 pt-6 text-neutral-900 [overflow-wrap:anywhere]">
       <header className="mb-5 flex items-center justify-between">
         <h1 className="text-xl font-bold">Check #{check.checkNumber}</h1>
-        <a href="/checks/history" className="text-sm text-neutral-500 underline">← History</a>
+        <Link prefetch={false} href="/checks/history" className="py-3 text-sm text-neutral-700 underline">← History</Link>
       </header>
 
       <div className="rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm">
@@ -58,18 +59,13 @@ export default async function CheckDetailPage({ params }: { params: Promise<{ id
           {rows.map(([label, value], i) => (
             <div key={i} className="flex items-start justify-between gap-4">
               <dt className="shrink-0 text-neutral-500">{label}</dt>
-              <dd className="break-words text-right">{value}</dd>
+              <dd className="min-w-0 text-right">{value}</dd>
             </div>
           ))}
         </dl>
       </div>
 
-      <CheckDetailActions
-        checkId={check.id}
-        checkNumber={check.checkNumber}
-        qbStatus={check.qbStatus}
-        printStatus={check.printStatus}
-      />
+      <CheckDetailActions key={check.id} check={check} />
 
       <div className="mt-6">
         <p className="mb-2 text-xs uppercase tracking-wide text-neutral-400">Audit timeline</p>

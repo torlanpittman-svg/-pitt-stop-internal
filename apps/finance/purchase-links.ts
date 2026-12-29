@@ -9,6 +9,7 @@ import { getDb } from '@/platform/db'
 import { businessReceipts } from '@/apps/expenses/schema'
 import { vehicleFinancialEvents } from '@/apps/auto-sales/schema'
 import { checks } from '@/apps/checks/schema'
+import { isCheckReadyForFinance } from './cash-checks'
 import { liveLedgerIds } from '@/apps/auto-sales/receipt-expenses'
 import { finEvents, finObligations, finQbPurchases, finTransactions, purchaseLinks } from './schema'
 
@@ -85,8 +86,11 @@ async function checkRecord(type: RecordType, id: string): Promise<string | null>
     return !q ? 'That QuickBooks entry has not been read into this app.' : q.missing ? 'That QuickBooks entry no longer exists in QuickBooks.' : null
   }
   if (type === 'check') {
-    const [c] = await db.select({ qbStatus: checks.qbStatus }).from(checks).where(eq(checks.id, id)).limit(1)
-    return !c ? 'Check not found.' : c.qbStatus === 'voided' ? 'A voided check cannot be matched.' : null
+    const [c] = await db.select({ qbStatus: checks.qbStatus, amountDeferred: checks.amountDeferred, amountCents: checks.amountCents })
+      .from(checks).where(eq(checks.id, id)).limit(1)
+    if (!c) return 'Check not found.'
+    if (c.qbStatus === 'voided') return 'A voided check cannot be matched.'
+    return isCheckReadyForFinance(c) ? null : 'Record this check in QuickBooks before matching it.'
   }
   if (type === 'vehicle_event') {
     const [v] = await db.select({ status: vehicleFinancialEvents.status }).from(vehicleFinancialEvents).where(eq(vehicleFinancialEvents.id, id)).limit(1)

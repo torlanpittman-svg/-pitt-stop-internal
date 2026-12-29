@@ -1,11 +1,11 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
 // The shared QuickBooks client is mocked — nothing here reaches QuickBooks.
-const h = vi.hoisted(() => ({ request: vi.fn() }))
-vi.mock('@/apps/quickbooks/client', () => ({ qbApiRequest: h.request, queryQBO: vi.fn(), qboEscape: (s: string) => s }))
+const h = vi.hoisted(() => ({ request: vi.fn(), query: vi.fn() }))
+vi.mock('@/apps/quickbooks/client', () => ({ qbApiRequest: h.request, queryQBO: h.query, qboEscape: (s: string) => s }))
 vi.mock('@/platform/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
-import { createCheckInQB, decideRecovery, type CreateCheckParams, type WrittenCheck } from './qb-check'
+import { createCheckInQB, findChecksByDocNumber, decideRecovery, type CreateCheckParams, type WrittenCheck } from './qb-check'
 
 const params = (over: Partial<CreateCheckParams> = {}): CreateCheckParams => ({
   bankAccountId: '31', expenseAccountId: '77', vendorId: 'V1', payeeType: 'Vendor', amountCents: 100, docNumber: '20000',
@@ -116,4 +116,10 @@ describe('decideRecovery — only an unmistakable match is ever adopted', () => 
     expect(decideRecovery([qb(), qb({ purchaseId: 'P2' })], expected).action).toBe('conflict')
     expect(decideRecovery([qb(), qb({ purchaseId: 'P2', totalCents: 1 })], expected).action).toBe('conflict')
   })
+})
+
+it('requires a valid QuickBooks response before treating a number as unused', async () => {
+  h.query.mockResolvedValueOnce({})
+  expect(await findChecksByDocNumber('20000')).toEqual([])
+  expect(h.query).toHaveBeenCalledWith(expect.stringContaining('20000'), { requireResponse: true })
 })

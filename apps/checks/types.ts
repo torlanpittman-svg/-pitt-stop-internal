@@ -27,7 +27,7 @@ export function categoryEntity(key: string): 'operating' | 'auto_sales' {
 }
 
 export type BankKey = 'operating' | 'auto_sales'
-export type QbStatus = 'pending' | 'writing' | 'recorded' | 'failed' | 'voided'
+export type QbStatus = 'awaiting_amount' | 'pending' | 'writing' | 'recorded' | 'failed' | 'voided'
 // 'submitted' = handed to the printer, awaiting a manager's confirmation that paper actually came out.
 export type PrintStatus = 'not_printed' | 'submitted' | 'printed' | 'print_failed'
 
@@ -38,7 +38,8 @@ export interface CheckView {
   bankKey: BankKey
   bankLabel: string
   payeeName: string
-  amountCents: number
+  amountCents: number | null
+  amountDeferred: boolean
   memo: string | null
   category: CheckCategoryKey
   categoryLabel: string

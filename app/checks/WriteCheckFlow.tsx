@@ -1,9 +1,7 @@
 'use client'
 /**
- * Write-a-Check flow (mobile-first). Steps: FORM → REVIEW (resolve payee + confirm) → result. The real
- * money mutation happens only when the manager taps "Record & Print Check" on the confirmation card;
- * printing happens on /checks/print after a successful QuickBooks recording. Idempotency key is minted
- * once per confirmation and reused across retries so a double-tap never writes two checks.
+ * The manager reviews a payment or explicitly reserves an amount-later check.
+ * One idempotency key per review survives retries. Printing always uses CheckPrintPanel.
  */
 import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
@@ -11,6 +9,8 @@ import { useRouter } from 'next/navigation'
 import type { CheckView } from '@/apps/checks/types'
 import GlobalSearch from '@/app/components/GlobalSearch'
 import CheckPrintPanel from './CheckPrintPanel'
+import UnfinishedChecks from './UnfinishedChecks'
+import { checkAmountLabel as fmt, parseCheckAmount } from './check-amount'
 
 type Bank = { key: 'operating' | 'auto_sales'; qboAccountId: string; label: string }
 type Cat = { key: string; label: string; entity: 'operating' | 'auto_sales'; hint: string; linksJob: boolean; linksVehicle: boolean }
@@ -30,14 +30,14 @@ interface Props {
   actorName: string
   enabled: boolean
   liveEnabled: boolean
+  blankStock: boolean
   readiness: Readiness
   banks: Record<'operating' | 'auto_sales', Bank>
   categories: Cat[]
   nextNumbers: { operating: number | null; auto_sales: number | null }
   recent: CheckView[]
+  unfinished: CheckView[]
 }
-
-const fmt = (cents: number) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 // ── Presentation only (dark operational theme; no behavior lives in these strings) ──
 const FOCUS = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500'
@@ -63,17 +63,13 @@ const ALERT_ERROR = `${ALERT} border-red-900/60 bg-red-950/30 text-red-200`
 const ALERT_SUCCESS = `${ALERT} border-emerald-900/60 bg-emerald-950/30 text-emerald-200`
 const STATUS_CHIP = 'rounded-md border border-gray-700 px-2 py-0.5 text-xs text-gray-300'
 
-function parseAmountToCents(s: string): number {
-  const n = Math.round(parseFloat(s.replace(/[^0-9.]/g, '')) * 100)
-  return Number.isFinite(n) ? n : NaN
-}
-
 export default function WriteCheckFlow(props: Props) {
   const router = useRouter()
   const [step, setStep] = useState<'form' | 'review' | 'result'>('form')
 
   const [payee, setPayee] = useState('')
   const [amount, setAmount] = useState('')
+  const [amountDeferred, setAmountDeferred] = useState(false)
   const [purpose, setPurpose] = useState('')
   const [category, setCategory] = useState('shop_general')
 
@@ -103,32 +99,35 @@ export default function WriteCheckFlow(props: Props) {
 
   const cat =props.categories.find((c) => c.key === category)!
   const entity = cat.entity
+  const separateStock = props.blankStock && entity === 'auto_sales'
   const bank = props.banks[entity]
   const nextNumber = props.nextNumbers[entity]
-  const amountCents = parseAmountToCents(amount)
-  const amountValid = Number.isInteger(amountCents) && amountCents > 0
+  const amountCents = parseCheckAmount(amount)
   const categoryConfigured = !props.readiness.missingCategoryAccounts.includes(category)
   const bankConfigured = entity === 'operating' ? props.readiness.operatingBankConfigured : props.readiness.autoSalesBankConfigured
   const linkKind: 'job' | 'vehicle' | null = cat.linksJob ? 'job' : cat.linksVehicle ? 'vehicle' : null
 
+  const categoryRequest = useRef(0)
   async function selectCategory(key: string) {
+    const requestNumber = ++categoryRequest.current
     setCategory(key)
     const next = props.categories.find((c) => c.key === key)!
     const kind = next.linksJob ? 'job' : next.linksVehicle ? 'vehicle' : null
     setLinkId(null); setLinkLabel(null); setLinkOptions([])
-    if (!kind) return
+    if (!kind) { setLinkLoading(false); return }
     setLinkLoading(true)
     try {
       const res = await fetch(`/api/checks/links?kind=${kind}`)
       const data = await res.json()
-      if (res.ok) setLinkOptions(data.options ?? [])
-    } catch { /* picker is optional — ignore load failure */ } finally { setLinkLoading(false) }
+      if (requestNumber === categoryRequest.current && res.ok) setLinkOptions(data.options ?? [])
+    } catch { /* picker is optional — ignore load failure */ } finally { if (requestNumber === categoryRequest.current) setLinkLoading(false) }
   }
 
   // ── Not configured yet ──
   if (!props.enabled || !props.readiness.operatingBankConfigured) {
     return (
       <Shell actorName={props.actorName}>
+        <UnfinishedChecks checks={props.unfinished} />
         <div role="status" className={ALERT_WARNING}>
           <p className="font-semibold">Check writing isn’t set up yet.</p>
           <ul className={`mt-2 list-disc pl-5 ${WRAP}`}>
@@ -145,7 +144,8 @@ export default function WriteCheckFlow(props: Props) {
   async function goReview() {
     setError(null)
     if (!payee.trim()) return setError('Enter who you are paying.')
-    if (!amountValid) return setError('Enter a valid amount greater than $0.00.')
+    if (amountDeferred && amount.trim()) return setError('Clear the amount before choosing to enter it later.')
+    if (!amountDeferred && amountCents === null) return setError('Enter $0.01 to $100,000.00 with up to two decimal places, or choose “Enter amount later”.')
     if (!bankConfigured) return setError(`No bank account configured for ${entity === 'auto_sales' ? 'Auto Sales' : 'operating'} checks.`)
     if (!categoryConfigured) return setError(`No expense account mapped for “${cat.label}”. Ask the owner to finish setup.`)
     setBusy(true)
@@ -182,7 +182,8 @@ export default function WriteCheckFlow(props: Props) {
           vendorId: chosenPayee?.id ?? null,
           payeeType: chosenPayee?.type ?? null,
           allowCreateVendor: preview?.decision === 'create' ? confirmCreate : false,
-          amountCents, memo: purpose.trim() || null, category,
+          ...(amountDeferred ? { amountDeferred: true, amountCents: null } : { amountCents }),
+          memo: purpose.trim() || null, category,
           linkedJobId: linkKind === 'job' ? linkId : null,
           linkedVehicleId: linkKind === 'vehicle' ? linkId : null,
           idempotencyKey: idemKey,
@@ -195,9 +196,10 @@ export default function WriteCheckFlow(props: Props) {
       if (res.status === 409 && data.error === 'payee_exists') { setPreview({ decision: 'use', payee: data.payee }); setChosenPayee(data.payee); setConfirmCreate(false); throw new Error(data.message) }
       if (res.status === 409 && data.error === 'payee_blocked') { setPreview({ decision: 'blocked', message: data.message, conflicts: data.conflicts ?? [] }); setChosenPayee(null); throw new Error(data.message) }
       if (res.status === 409 && data.error === 'payee_not_found') { setPreview({ decision: 'create' }); setChosenPayee(null); setConfirmCreate(false); throw new Error(data.message) }
-      if (!res.ok && !data.check) throw new Error(data.message || 'Could not record the check.')
+      if (!data.check) throw new Error(data.message || 'Could not confirm the check. Retry here or look in Check history.')
       setResult({ recorded: !!data.recorded, check: data.check, error: data.error })
       setStep('result')
+      if (data.check.amountDeferred) router.replace(`/checks/${data.check.id}`)
     } catch (e) {
       setError(String((e as Error).message))
     } finally {
@@ -208,6 +210,14 @@ export default function WriteCheckFlow(props: Props) {
   // ── RESULT ──
   if (step === 'result' && result) {
     const c = result.check
+    // Keep the reserved check reachable even if loading its detail page is interrupted.
+    if (c.amountDeferred) {
+      return (
+        <Shell actorName={props.actorName}>
+          <a className={ACTION_PRIMARY} href={`/checks/${c.id}`}>Open check #{c.checkNumber} for {c.payeeName}</a>
+        </Shell>
+      )
+    }
     return (
       <Shell actorName={props.actorName}>
         {result.recorded ? (
@@ -258,18 +268,26 @@ export default function WriteCheckFlow(props: Props) {
   if (step === 'review') {
     return (
       <Shell actorName={props.actorName}>
-        <button type="button" onClick={() => setStep('form')} className={`-mt-2 mb-2 flex min-h-11 items-center gap-1.5 text-sm font-medium text-blue-400 hover:text-blue-300 ${FOCUS}`}><span aria-hidden="true">←</span>Edit details</button>
+        <button type="button" disabled={busy} onClick={() => setStep('form')} className={`-mt-2 mb-2 flex min-h-11 items-center gap-1.5 text-sm font-medium text-blue-400 hover:text-blue-300 ${FOCUS}`}><span aria-hidden="true">←</span>Edit details</button>
         <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
           <h2 className="text-lg font-bold text-white">Review this check</h2>
           <dl className="mt-2 divide-y divide-gray-800">
             <Row label="Pay to"><span className="text-lg font-semibold text-white">{payee.trim()}</span></Row>
-            <Row label="Amount"><span className="text-3xl font-bold tabular-nums text-white">{amountValid ? fmt(amountCents) : '—'}</span></Row>
+            <Row label="Amount"><span className="text-2xl font-bold tabular-nums text-white">{amountDeferred ? 'Leave blank' : fmt(amountCents)}</span></Row>
             {purpose.trim() && <Row label="For">{purpose.trim()}</Row>}
             <Row label="From">{bank.label}</Row>
             <Row label="Category">{cat.label}{entity === 'auto_sales' && <span className="ml-2 inline-block rounded-full border border-purple-900/60 bg-purple-950/40 px-2 py-0.5 text-xs font-semibold text-purple-300">Auto Sales — separate</span>}</Row>
             {linkKind && <Row label={linkKind === 'job' ? 'Customer vehicle' : 'Auto Sales vehicle'}>{linkLabel ?? 'Not specified'}</Row>}
             <Row label="Check #"><span className="tabular-nums">{nextNumber != null ? `${nextNumber} (next)` : '—'}</span></Row>
           </dl>
+
+          {amountDeferred && (
+            <div className={`mt-4 ${ALERT_WARNING}`}>
+              <p className="font-semibold">Both amount fields will print blank.</p>
+              <p className="mt-1">Keep the check secure. Fill in the amount in numbers and words before signing.</p>
+              <p className="mt-1">QuickBooks won’t record a payment until you enter the amount in Checks to finish.</p>
+            </div>
+          )}
 
           {/* Payee resolution */}
           <div className="mt-4 rounded-xl border border-gray-700 bg-gray-950/60 p-3 text-sm text-gray-200">
@@ -312,8 +330,8 @@ export default function WriteCheckFlow(props: Props) {
 
         {error && <p role="alert" className={`mt-3 ${ALERT_ERROR} ${WRAP}`}>{error}</p>}
         {props.liveEnabled ? (
-          <button type="button" disabled={busy || preview?.decision === 'blocked'} onClick={record} className={`mt-4 ${ACTION_CONFIRM}`}>
-            {busy ? 'Recording…' : 'Record & Print Check'}
+          <button type="button" disabled={busy || preview?.decision === 'blocked'} onClick={record} className={`mt-4 ${amountDeferred ? ACTION_PRIMARY : ACTION_CONFIRM}`}>
+            {amountDeferred ? (busy ? 'Reserving…' : 'Reserve check number & continue to print') : (busy ? 'Recording…' : 'Record & Print Check')}
           </button>
         ) : (
           <div className="mt-4">
@@ -326,7 +344,7 @@ export default function WriteCheckFlow(props: Props) {
             {jobStatus && <div className="mt-2"><PrinterStatus status={jobStatus} /></div>}
           </div>
         )}
-        <button type="button" onClick={() => setStep('form')} className={`mt-2 ${ACTION_SECONDARY}`}>{props.liveEnabled ? 'Cancel' : 'Back'}</button>
+        <button type="button" disabled={busy} onClick={() => setStep('form')} className={`mt-2 ${ACTION_SECONDARY}`}>{props.liveEnabled ? 'Cancel' : 'Back'}</button>
       </Shell>
     )
   }
@@ -334,6 +352,7 @@ export default function WriteCheckFlow(props: Props) {
   // ── FORM ──
   return (
     <Shell actorName={props.actorName}>
+      <UnfinishedChecks checks={props.unfinished} />
       <div className="space-y-5">
         {!props.liveEnabled && (
           <div role="status" className={ALERT_WARNING}>
@@ -342,7 +361,7 @@ export default function WriteCheckFlow(props: Props) {
         )}
         <div className="min-w-0">
           <label htmlFor="check-payee" className={LABEL}>Pay to</label>
-          <input id="check-payee" value={payee} onChange={(e) => setPayee(e.target.value)} placeholder="Who are you paying?" className={`${CONTROL} min-h-11 py-2`} />
+          <input id="check-payee" disabled={busy} value={payee} onChange={(e) => setPayee(e.target.value)} placeholder="Who are you paying?" className={`${CONTROL} min-h-11 py-2`} />
           {/* The input scrolls a long name sideways; this readout shows all of it while typing. */}
           {payee.trim() && (
             <p className={`mt-2 border-l-2 border-blue-500 pl-3 text-base font-semibold text-white ${WRAP}`}>
@@ -355,14 +374,23 @@ export default function WriteCheckFlow(props: Props) {
           <label htmlFor="check-amount" className={LABEL}>Amount</label>
           <div className="flex min-h-14 items-center rounded-xl border border-gray-700 bg-gray-800 px-4 transition-colors focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500">
             <span className="text-2xl text-gray-400">$</span>
-            <input id="check-amount" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" placeholder="0.00" className="w-full min-w-0 bg-transparent py-2 pl-2 text-2xl font-semibold tabular-nums text-white outline-none placeholder:font-normal placeholder:text-gray-500" />
+            <input id="check-amount" value={amount} disabled={busy || amountDeferred} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" placeholder={amountDeferred ? 'Leave blank' : '0.00'} className="w-full min-w-0 bg-transparent py-2 pl-2 text-2xl font-semibold tabular-nums text-white outline-none placeholder:font-normal placeholder:text-gray-400" />
           </div>
+          <label className="mt-1 flex min-h-11 items-center gap-3 text-base font-medium text-white">
+            <input type="checkbox" className="h-5 w-5 shrink-0 accent-blue-600" checked={amountDeferred}
+              disabled={!!amount.trim() || busy || separateStock} aria-describedby="amount-later-hint"
+              onChange={(e) => { setAmountDeferred(e.target.checked); setError(null) }} />
+            Enter amount later
+          </label>
+          <p id="amount-later-hint" className="text-sm text-gray-300">
+            {separateStock ? 'Enter amount later is unavailable for Auto Sales on this check stock.' : amount.trim() ? 'Clear the amount to choose this option.' : 'Print with both amount fields blank. Enter the total later to record the payment in QuickBooks.'}
+          </p>
         </div>
         <div className="min-w-0">
           <label htmlFor="check-purpose" className={LABEL}>What is this for?</label>
           {/* Multi-line so a long memo is readable in full. The stored value stays single-line exactly as
               the old text input kept it: Enter is ignored and pasted CR/LF characters are stripped. */}
-          <textarea id="check-purpose" rows={2} value={purpose}
+          <textarea id="check-purpose" disabled={busy} rows={2} value={purpose}
             onChange={(e) => setPurpose(e.target.value.replace(/[\r\n]/g, ''))}
             onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault() }}
             placeholder="Purpose / memo" className={`${CONTROL} min-h-24 py-3 [field-sizing:content]`} />
@@ -371,10 +399,11 @@ export default function WriteCheckFlow(props: Props) {
           <legend className={LABEL}>Category</legend>
           <div className="grid grid-cols-2 gap-2">
             {props.categories.map((c) => (
-              <button key={c.key} type="button" aria-pressed={category === c.key} onClick={() => selectCategory(c.key)}
+              <button key={c.key} type="button" disabled={busy || (props.blankStock && amountDeferred && c.entity === 'auto_sales')}
+                aria-pressed={category === c.key} onClick={() => selectCategory(c.key)}
                 className={`${TILE} ${category === c.key ? TILE_ON : TILE_OFF}`}>
                 <div className="font-medium">{c.label}</div>
-                {c.entity === 'auto_sales' && <div className="text-xs text-purple-300">separate books</div>}
+                {c.entity === 'auto_sales' && <div className="text-xs text-purple-300">{props.blankStock && amountDeferred ? 'Amount required' : 'separate books'}</div>}
               </button>
             ))}
           </div>
@@ -392,10 +421,10 @@ export default function WriteCheckFlow(props: Props) {
               <p className="text-sm text-gray-400">{linkKind === 'job' ? 'No vehicles on the Work Board right now.' : 'No inventory vehicles found.'}</p>
             ) : (
               <div className="max-h-72 space-y-2 overflow-y-auto rounded-2xl border border-gray-800 bg-gray-900 p-2">
-                <button type="button" aria-pressed={linkId === null} onClick={() => { setLinkId(null); setLinkLabel(null) }}
+                <button type="button" disabled={busy} aria-pressed={linkId === null} onClick={() => { setLinkId(null); setLinkLabel(null) }}
                   className={`${TILE} ${linkId === null ? TILE_ON : TILE_OFF}`}>None / not vehicle-specific</button>
                 {linkOptions.map((o) => (
-                  <button key={o.id} type="button" aria-pressed={linkId === o.id} onClick={() => { setLinkId(o.id); setLinkLabel(o.label) }}
+                  <button key={o.id} type="button" disabled={busy} aria-pressed={linkId === o.id} onClick={() => { setLinkId(o.id); setLinkLabel(o.label) }}
                     className={`${TILE} ${linkId === o.id ? TILE_ON : TILE_OFF}`}>
                     <div className="font-medium">{o.label}</div>
                     {o.sub && <div className={`text-xs ${linkId === o.id ? 'text-gray-300' : 'text-gray-400'}`}>{o.sub}</div>}
@@ -411,7 +440,7 @@ export default function WriteCheckFlow(props: Props) {
 
         <div className="pt-2">
           <button type="button" disabled={busy} onClick={sendTestToShopPrinter} className={DASHED_ACTION}>Send VOID test page to shop printer (no check recorded)</button>
-          <a href="/checks/print?test=1" className={`flex min-h-11 w-full items-center justify-center text-center text-sm text-gray-400 underline underline-offset-2 hover:text-white ${FOCUS}`}>or preview/print on this device</a>
+          <Link prefetch={false} href="/checks/print?test=1" className={`flex min-h-11 w-full items-center justify-center text-center text-sm text-gray-400 underline underline-offset-2 hover:text-white ${FOCUS}`}>or preview a VOID test on this device</Link>
         </div>
         {jobStatus && <PrinterStatus status={jobStatus} />}
 
@@ -419,7 +448,7 @@ export default function WriteCheckFlow(props: Props) {
           <section aria-labelledby="recent-checks-heading" className="border-t border-gray-800 pt-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4">
               <h2 id="recent-checks-heading" className="text-lg font-bold text-white">Recent checks</h2>
-              <a href="/checks/history" className={`flex min-h-11 items-center text-sm font-medium text-blue-400 hover:text-blue-300 ${FOCUS}`}>See all checks</a>
+              <Link prefetch={false} href="/checks/history" className={`flex min-h-11 items-center text-sm font-medium text-blue-400 hover:text-blue-300 ${FOCUS}`}>See all checks</Link>
             </div>
             <div className="space-y-3">
               {props.recent.map((c) => (
@@ -485,7 +514,7 @@ export default function WriteCheckFlow(props: Props) {
   }
 
   function resetAll() {
-    setPayee(''); setAmount(''); setPurpose(''); setCategory('shop_general')
+    setPayee(''); setAmount(''); setAmountDeferred(false); setPurpose(''); setCategory('shop_general')
     setLinkId(null); setLinkLabel(null); setLinkOptions([])
     setPreview(null); setChosenPayee(null); setConfirmCreate(false); setIdemKey(''); setResult(null); setError(null); setStep('form')
   }
@@ -501,7 +530,7 @@ function Shell({ actorName, children }: { actorName: string; children: React.Rea
           <div className="ml-auto flex min-w-0 flex-wrap items-center gap-3">
             {/* The shared search trigger is only icon-wide; give it a 44px tap target from here. */}
             <div className="flex items-center [&>button]:min-h-11 [&>button]:min-w-11 [&>button]:justify-center"><GlobalSearch /></div>
-            <a href="/checks/history" className={`flex min-h-11 items-center rounded-xl border border-gray-700 px-3 font-medium text-gray-200 transition-colors hover:border-gray-600 hover:bg-gray-800/60 ${FOCUS}`}>Check history</a>
+            <Link prefetch={false} href="/checks/history" className={`flex min-h-11 items-center rounded-xl border border-gray-700 px-3 font-medium text-gray-200 transition-colors hover:border-gray-600 hover:bg-gray-800/60 ${FOCUS}`}>Check history</Link>
           </div>
         </nav>
       </header>

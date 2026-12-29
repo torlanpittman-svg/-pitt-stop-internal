@@ -50,6 +50,8 @@ export default async function CheckPrintPage({ searchParams }: { searchParams: P
   } else {
     const c = await getCheckView(id)
     if (!c) redirect('/checks')
+    // An amount entered later only completes the accounting for the original paper.
+    if (c.amountDeferred) redirect(`/checks/${c.id}`)
     checkId = c!.id
     checkNumber = c!.checkNumber
     printable = c!.qbStatus === 'recorded'

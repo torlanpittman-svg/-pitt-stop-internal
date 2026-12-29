@@ -1,6 +1,30 @@
 # Check Printing — Status and Handoff
 
-Last updated: **2026-10-13**.
+## Enter amount later · local change, December 29, 2026
+
+Managers and admins can choose **Enter amount later** in Write a Check. Review the payee, bank,
+category, vehicle and memo, reserve the number, then send the original to the shop printer. Confirm
+that the correct paper came out with both amount fields blank. Keep it secure. Write both the
+numeric and written amounts before signing. Open **Checks to finish** in Checks or Check History,
+enter the same total, review it and record it in QuickBooks. The first saved amount is locked.
+If recording fails, retry on that same check. No second copy will print.
+
+The normal flow still records the payment before printing. The explicit exception stores a null
+amount, the resolved payee, the original company, date, accounts and job link. A new vendor still
+requires the existing confirmation. No Purchase is created until the amount is submitted. The
+shop printer's blank stock has one operating account, so this option is unavailable for Auto Sales
+on that stock. Browser prints and replacement copies are disabled for these checks. If the paper
+is lost or spoiled, keep the original number reserved and escalate to the owner. No automatic
+void, release of a reserved check or accounting reversal is provided.
+
+**Release requirements.** Before any approved release, compare against current remote main, check
+the migration number, and verify the live target, bank mapping, flags and existing queue. Apply
+`0084_check_amount_later.sql` before the new code. Verify the constraint and unique index. Existing
+checks keep their amounts. No printer software update is required. Once any deferred check exists,
+keep the schema in place and roll forward with compatible code. An older app cannot interpret null
+amounts or complete these checks. No test sends or real payments are part of release verification.
+
+## Historical print setup · October 13, 2026
 
 Stock: **Blue Summit BSS-92588-301** — genuinely blank, 3-part perforated, check in the TOP position,
 3.5" check section (first perforation 3.5" from the top), no preprinted MICR. This is the stock actually

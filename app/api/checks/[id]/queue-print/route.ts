@@ -1,8 +1,8 @@
 /**
- * POST /api/checks/[id]/queue-print — enqueue a recorded check onto the cloud print queue for the
+ * POST /api/checks/[id]/queue-print — enqueue a recorded check or an explicit amount-later original for the
  * always-on shop print bridge (production path; the phone never talks to the printer). Refused (409)
  * while the check already has an open print job, and once it is printed unless `reprint:true` is sent
- * deliberately. Never creates/alters a QuickBooks transaction. Manager-only.
+ * deliberately for a regular check. Deferred checks cannot be reprinted. Never creates/alters a QuickBooks transaction. Manager-only.
  *
  * Body: { reprint?: boolean }
  */

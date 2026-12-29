@@ -70,7 +70,11 @@ export async function releaseIfLast(bankKey: BankKey, reserved: number): Promise
   const [row] = await getDb()
     .update(checkSequence)
     .set({ nextNumber: reserved, updatedAt: new Date() })
-    .where(and(eq(checkSequence.bankKey, bankKey), eq(checkSequence.nextNumber, reserved + 1)))
+    .where(and(
+      eq(checkSequence.bankKey, bankKey), eq(checkSequence.nextNumber, reserved + 1),
+      // A lost INSERT response can look like failure even when the number is already bound.
+      sql`NOT EXISTS (SELECT 1 FROM checks WHERE bank_key = ${bankKey} AND check_number = ${reserved})`,
+    ))
     .returning({ nextNumber: checkSequence.nextNumber })
   return !!row
 }

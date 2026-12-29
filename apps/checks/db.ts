@@ -4,7 +4,7 @@
  * recorded, print, print_failed, reprinted, void-requested — is always reconstructable.
  */
 import { getDb } from '@/platform/db'
-import { desc, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import { checks, checkEvents } from './schema'
 import { getCheckConfig } from './config'
 import type { CheckView, QbStatus, PrintStatus, BankKey, CheckCategoryKey } from './types'
@@ -24,7 +24,9 @@ export interface InsertCheckInput {
   payeeName: string
   payeeQboVendorId: string | null
   payeeQboEntityType: PayeeType
-  amountCents: number
+  amountCents: number | null
+  amountDeferred: boolean
+  realmId: string
   memo: string | null
   category: CheckCategoryKey
   expenseQboAccountId: string
@@ -46,6 +48,9 @@ export async function insertCheck(input: InsertCheckInput): Promise<string> {
     payeeQboVendorId: input.payeeQboVendorId,
     payeeQboEntityType: input.payeeQboEntityType,
     amountCents: input.amountCents,
+    amountDeferred: input.amountDeferred,
+    qbStatus: input.amountDeferred ? 'awaiting_amount' : 'pending',
+    realmId: input.amountDeferred ? input.realmId : null,
     memo: input.memo,
     category: input.category,
     expenseQboAccountId: input.expenseQboAccountId,
@@ -70,6 +75,55 @@ export async function getCheckByIdempotencyKey(key: string): Promise<CheckRow | 
   return row ?? null
 }
 
+// A manager confirming paper must not leave a printed job with no route to enter the amount.
+// Transition the original, its check and the audit trail in one statement.
+export async function confirmDeferredPrint(id: string, jobId: string, actor: string | null): Promise<boolean> {
+  const result = await getDb().execute(sql`
+    WITH finished AS (
+      UPDATE print_jobs SET status = 'printed', printed_at = now(), updated_at = now(), error = NULL
+       WHERE id = ${jobId}::uuid AND check_id = ${id}::uuid AND kind = 'check'
+         AND payload->>'amountDeferred' = 'true' AND status IN ('submitted','claimed','stuck')
+         AND EXISTS (SELECT 1 FROM checks WHERE id = ${id}::uuid AND amount_deferred
+                      AND qb_status = 'awaiting_amount' AND printed_at IS NULL)
+       RETURNING check_id, id
+    ), confirmed AS (
+      UPDATE checks SET print_status = 'printed', printed_at = now(), updated_at = now()
+        FROM finished WHERE checks.id = finished.check_id
+       RETURNING checks.id, finished.id AS job_id
+    )
+    INSERT INTO check_events (check_id, actor, action, detail)
+    SELECT id, ${actor}, 'print_confirmed', jsonb_build_object('jobId', job_id, 'amountDeferred', true) FROM confirmed
+    RETURNING id
+  `)
+  return affectedOne(result)
+}
+
+function affectedOne(result: unknown) {
+  const rows = (result as { rows?: unknown[] }).rows ?? result
+  return Array.isArray(rows) && rows.length === 1
+}
+
+// Only the first amount wins. A crash between this commit and the QB call leaves a normal,
+// retryable pending write. The audit event and the amount always commit together.
+export async function setHandwrittenAmount(id: string, cents: number, actor: string | null): Promise<boolean> {
+  const result = await getDb().execute(sql`
+    WITH finalized AS (
+      UPDATE checks SET amount_cents = ${cents}, qb_status = 'pending', updated_at = now()
+       WHERE id = ${id}::uuid AND amount_deferred AND qb_status = 'awaiting_amount'
+         AND amount_cents IS NULL AND qbo_txn_id IS NULL AND print_status = 'printed'
+         AND EXISTS (SELECT 1 FROM print_jobs WHERE check_id = checks.id AND status = 'printed'
+                      AND kind = 'check' AND payload->>'amountDeferred' = 'true')
+         AND NOT EXISTS (SELECT 1 FROM print_jobs WHERE check_id = checks.id
+                          AND status IN ('queued','claimed','submitted','stuck'))
+       RETURNING id, amount_cents
+    )
+    INSERT INTO check_events (check_id, actor, action, detail)
+    SELECT id, ${actor}, 'amount_entered', jsonb_build_object('amountCents', amount_cents) FROM finalized
+    RETURNING id
+  `)
+  return affectedOne(result)
+}
+
 export async function markRecorded(id: string, qbo: { txnId: string; docNumber: string | null; syncToken: string; realmId: string | null }): Promise<void> {
   await getDb().update(checks).set({
     qboTxnId: qbo.txnId, qboDocNumber: qbo.docNumber, qboSyncToken: qbo.syncToken, realmId: qbo.realmId,
@@ -88,6 +142,7 @@ export async function acquireQbWriteLock(id: string): Promise<boolean> {
   const res = await getDb().execute(sql`
     UPDATE checks SET qb_status = 'writing', updated_at = now()
      WHERE id = ${id}::uuid AND qbo_txn_id IS NULL
+       AND amount_cents > 0 AND (NOT amount_deferred OR print_status = 'printed')
        AND (qb_status IN ('pending', 'failed')
             OR (qb_status = 'writing' AND updated_at < now() - interval '${sql.raw(String(QB_LOCK_STALE_SECONDS))} seconds'))
     RETURNING id
@@ -97,15 +152,18 @@ export async function acquireQbWriteLock(id: string): Promise<boolean> {
 }
 
 export async function markQbFailed(id: string, error: string): Promise<void> {
-  await getDb().update(checks).set({ qbStatus: 'failed', qbError: error.slice(0, 4000), updatedAt: new Date() }).where(eq(checks.id, id))
+  await getDb().update(checks).set({ qbStatus: 'failed', qbError: error.slice(0, 4000), updatedAt: new Date() })
+    .where(and(eq(checks.id, id), isNull(checks.qboTxnId), eq(checks.qbStatus, 'writing')))
 }
 
 export async function setPrintStatus(id: string, status: PrintStatus, opts: { bumpReprint?: boolean } = {}): Promise<CheckRow | null> {
   const patch: Record<string, unknown> = { printStatus: status, updatedAt: new Date() }
   if (status === 'printed') patch.printedAt = new Date()
   if (opts.bumpReprint) patch.reprintCount = sql`${checks.reprintCount} + 1`
-  const [row] = await getDb().update(checks).set(patch).where(eq(checks.id, id)).returning()
-  return row ?? null
+  // A late bridge report must never undo confirmation by a manager.
+  const [row] = await getDb().update(checks).set(patch)
+    .where(and(eq(checks.id, id), sql`(NOT amount_deferred OR print_status <> 'printed')`)).returning()
+  return row ?? getCheckRow(id)
 }
 
 export async function setQbStatus(id: string, status: QbStatus): Promise<void> {
@@ -114,6 +172,15 @@ export async function setQbStatus(id: string, status: QbStatus): Promise<void> {
 
 export async function listRecentChecks(limit = 50): Promise<CheckView[]> {
   const rows = await getDb().select().from(checks).orderBy(desc(checks.createdAt)).limit(limit)
+  const cfg = await getCheckConfig()
+  return rows.map((r) => toView(r, cfg.banks[r.bankKey as BankKey]?.label ?? r.bankKey))
+}
+
+// Keep even old unfinished checks reachable after they fall off the recent list.
+export async function listUnfinishedDeferredChecks(): Promise<CheckView[]> {
+  const rows = await getDb().select().from(checks)
+    .where(sql`amount_deferred AND qb_status NOT IN ('recorded','voided')`).orderBy(checks.createdAt)
+  if (!rows.length) return []
   const cfg = await getCheckConfig()
   return rows.map((r) => toView(r, cfg.banks[r.bankKey as BankKey]?.label ?? r.bankKey))
 }
@@ -132,6 +199,7 @@ export function toView(r: CheckRow, bankLabel: string): CheckView {
     bankLabel,
     payeeName: r.payeeName,
     amountCents: r.amountCents,
+    amountDeferred: r.amountDeferred,
     memo: r.memo,
     category: r.category as CheckCategoryKey,
     categoryLabel: categoryDef(r.category)?.label ?? r.category,

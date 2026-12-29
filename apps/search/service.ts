@@ -284,7 +284,7 @@ async function queryReceipts(p: ParsedQuery): Promise<RawCandidate[]> {
 // ── Checks — MANAGER-only (Write-a-Check permission). Amounts only reach managers. ────────────────────
 interface CheckRow {
   id: string; check_number: number; payee_name: string | null; memo: string | null
-  amount_cents: number; qb_status: string | null; check_date: string; entity: string | null; created_at: string
+  amount_cents: number | null; qb_status: string | null; check_date: string; entity: string | null; created_at: string
 }
 async function queryChecks(p: ParsedQuery): Promise<RawCandidate[]> {
   const db = getDb()
@@ -302,13 +302,14 @@ async function queryChecks(p: ParsedQuery): Promise<RawCandidate[]> {
   return rowsOf<CheckRow>(res).map((r) => {
     const num = String(r.check_number)
     const sub = [r.check_date, money(r.amount_cents)].filter(Boolean).join(' · ')
+    const status = r.qb_status === 'awaiting_amount' ? 'Needs amount' : r.qb_status
     return {
       category: 'checks',
       id: r.id,
       href: `/checks/${r.id}`,
       title: `#${num} · ${r.payee_name || 'Payee'}`,
       subtitle: sub || '—',
-      badge: [r.entity === 'auto_sales' ? 'auto sales' : null, r.qb_status].filter(Boolean).join(' · ') || undefined,
+      badge: [r.entity === 'auto_sales' ? 'auto sales' : null, status].filter(Boolean).join(' · ') || undefined,
       sortKey: r.created_at,
       matchFields: { ids: [num], text: [r.payee_name, r.memo] },
     }

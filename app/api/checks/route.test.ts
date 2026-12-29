@@ -100,3 +100,23 @@ describe('/api/checks — payee problems come back as clear, distinct answers (n
     expect(await res.json()).toMatchObject(body)
   })
 })
+
+describe('reserve a check without posting a payment', () => {
+  async function reserve(values: Record<string, unknown>) {
+    const original = request('POST', await signEmployeeSession(TORLAN))
+    return POST(new NextRequest(original.url, { method: 'POST', headers: original.headers, body: JSON.stringify({ ...BODY, ...values }) }))
+  }
+
+  it('accepts only explicit opt-in with a null amount', async () => {
+    h.create.mockResolvedValue({ recorded: false, check: { id: 'C1', qbStatus: 'awaiting_amount', amountDeferred: true, amountCents: null } })
+    const res = await reserve({ amountDeferred: true, amountCents: null })
+    expect(await res.json()).toMatchObject({ ok: true, recorded: false, check: { amountCents: null } })
+    expect(h.create).toHaveBeenCalledWith(expect.objectContaining({ amountDeferred: true, amountCents: null }), { key: 'torlan', name: 'Torlan' })
+  })
+  it('never treats a missing amount, string, or a contradictory choice as a blank check', async () => {
+    for (const fields of [{ amountCents: null }, { amountCents: false }, { amountDeferred: 'true', amountCents: null }, { amountDeferred: true, amountCents: 100 }]) {
+      expect((await reserve(fields)).status).toBe(400)
+    }
+    expect(h.create).not.toHaveBeenCalled()
+  })
+})

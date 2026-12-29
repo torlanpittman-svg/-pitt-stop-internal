@@ -31,13 +31,13 @@ vi.mock('@/apps/quickbooks/connection', () => ({ getValidAccessToken: vi.fn(asyn
 import { getDb } from '@/platform/db'
 import { DEFAULT_LAYOUT } from './layout'
 import {
-  createAndRecordCheck, retryQbWrite, queueCheckPrint, recordPrintResult, applyBridgeResult, resolvePrintJob,
+  createAndRecordCheck, finalizeCheckAmount, assertPrintable, retryQbWrite, queueCheckPrint, recordPrintResult, applyBridgeResult, resolvePrintJob,
   enqueueTestPrint, enqueueBankSpecimen, renderClaimedJob, reconcileExpiredJobs, assertCheckRealm, qbRequestId, CheckValidationError,
 } from './service'
 import { claimNextJob, getJob, enqueuePrintJob, recordBridgeHeartbeat, getBridgeStatus, jobsForCheck, expireStaleJobs, PRINT_JOB_TTL_MINUTES } from './print-queue'
-import { getCheckRow, acquireQbWriteLock, checkEventHistory } from './db'
+import { getCheckRow, acquireQbWriteLock, checkEventHistory, listUnfinishedDeferredChecks, setPrintStatus } from './db'
 import { PayeeLookupError, PayeeExistsError, PayeeBlockedError, PayeeNotFoundError, AmbiguousPayeeError } from './payee'
-import { initCheckSequence, peekNextNumber } from './numbering'
+import { initCheckSequence, peekNextNumber, releaseIfLast } from './numbering'
 
 const pg = new PGlite()
 const migration = (f: string) => readFileSync(join(process.cwd(), 'drizzle', 'migrations', 'manual', f), 'utf8')
@@ -53,6 +53,7 @@ beforeAll(async () => {
   await pg.exec(migration('0050_check_print_safety.sql'))
   await pg.exec(migration('0055_check_payee_entity_type.sql'))
   await pg.exec(migration('0066_oil_stickers.sql')) // print_bridges.label_printer + sticker dedup index
+  await pg.exec(migration('0084_check_amount_later.sql'))
   // app_settings exactly as migration 0016 creates it (the bank-specimen slot lives there)
   await pg.exec(/CREATE TABLE IF NOT EXISTS app_settings \([\s\S]*?\n\);/.exec(migration('0016_fees_and_settings.sql'))![0])
   vi.mocked(getDb).mockReturnValue(drizzle(pg) as unknown as ReturnType<typeof getDb>)
@@ -723,5 +724,189 @@ describe('bridge status (heartbeat)', () => {
     await pg.query(`UPDATE print_bridges SET last_seen_at = now() - interval '5 minutes'`)
     s = await getBridgeStatus()
     expect(s.online).toBe(false); expect(s.bridges[0].online).toBe(false)
+  })
+})
+
+describe('print first, enter the handwritten amount later', () => {
+  const link = '12345678-0000-4000-8000-000000000001'
+  const deferred = () => ({
+    ...input(), amountDeferred: true, amountCents: null, category: 'customer_job' as const,
+    checkDate: '2026-10-12', memo: 'Paint - test truck', linkedJobId: link,
+  })
+  async function printed() {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    const job = await sentAndClaimed(check.id)
+    await applyBridgeResult(job, 'submitted', null)
+    return resolvePrintJob(check.id, job, 'printed', actor)
+  }
+
+  it('keeps one number and the original job, prints neither amount, then posts once without a second print', async () => {
+    const request = deferred()
+    const [a, b] = await Promise.all([createAndRecordCheck(request, actor), createAndRecordCheck(request, actor)])
+    const { id } = a.check
+    expect(b.check.id).toBe(id)
+    expect(a.recorded).toBe(false)
+    expect(a.check).toMatchObject({ checkNumber: 20000, amountCents: null, amountDeferred: true, qbStatus: 'awaiting_amount', qboTxnId: null, linkedJobId: link })
+    expect(await peekNextNumber('operating')).toBe(20001)
+    expect(await listUnfinishedDeferredChecks()).toEqual([a.check])
+    await expectCode(retryQbWrite(id, actor), 'amount_required')
+    expect(await acquireQbWriteLock(id)).toBe(false)
+    await expectCode(finalizeCheckAmount(id, 75025, actor), 'print_unconfirmed')
+    await expectCode(recordPrintResult(id, true, actor), 'deferred_print_only')
+    await expectCode(queueCheckPrint(id, actor, { reprint: true }), 'already_printed')
+    const jobs = await Promise.allSettled([queueCheckPrint(id, actor), queueCheckPrint(id, actor)])
+    expect(jobs.filter(j => j.status === 'fulfilled')).toHaveLength(1)
+    const job = (await claimNextJob('LAPTOP'))!
+    const payload = job.payload as import('./render').CheckPrintPayload
+    expect(payload.amountDeferred).toBe(true)
+    expect(payload.fields.filter(f => f.key.startsWith('amount')).map(f => f.value)).toEqual(['', ''])
+    expect(JSON.stringify(payload)).not.toContain(ACCOUNT)
+    const out = await renderClaimedJob(job)
+    expect(out).toHaveProperty('pdf')
+    const pdf = (out as { pdf: Buffer }).pdf.toString('latin1')
+    for (const term of ['(Thompson Derrig)', '(Paint - test truck)', '(20000)', '(10/12/2026)', '/BaseFont /GnuMICR']) expect(pdf).toContain(term)
+    expect(pdf).not.toMatch(/\$0\.00|Zero and|00\/100|NOT NEGOTIABLE/)
+    await applyBridgeResult(job.id, 'submitted', null)
+    expect((await getCheckRow(id))?.printStatus).toBe('submitted')
+    await expectCode(finalizeCheckAmount(id, 75025, actor), 'print_unconfirmed')
+    await resolvePrintJob(id, job.id, 'printed', actor)
+    await setPrintStatus(id, 'submitted') // late bridge report
+    expect((await getCheckRow(id))?.printStatus).toBe('printed')
+    await expectCode(resolvePrintJob(id, job.id, 'printed', actor), 'job_already_resolved')
+    expect(await enqueuePrintJob({ checkId: id, payload })).toBeNull() // stale concurrent sender after confirmation
+    expect(h.createCheckInQB).not.toHaveBeenCalled()
+    h.cfg.categoryAccounts = { customer_job: 'changed' }
+    const results = await Promise.all([finalizeCheckAmount(id, 75025, actor), finalizeCheckAmount(id, 75025, actor)])
+    expect(results.some(r => r.recorded)).toBe(true)
+    expect((await finalizeCheckAmount(id, 75025, actor)).recorded).toBe(true)
+    await expectCode(finalizeCheckAmount(id, 123, actor), 'amount_conflict')
+    expect(h.createCheckInQB).toHaveBeenCalledTimes(1)
+    expect(h.createCheckInQB.mock.calls[0][0]).toMatchObject({
+      bankAccountId: '31', expenseAccountId: '16', vendorId: 'V1', payeeType: 'Vendor',
+      docNumber: '20000', amountCents: 75025, memo: request.memo, txnDate: request.checkDate,
+    })
+    expect((await getCheckRow(id))).toMatchObject({ amountCents: 75025, qbStatus: 'recorded', printStatus: 'printed', linkedJobId: link })
+    expect(await listUnfinishedDeferredChecks()).toEqual([])
+    expect((await events(id)).filter(e => e === 'amount_entered')).toHaveLength(1)
+    expect(await jobsForCheck(id)).toHaveLength(1)
+    await expectCode(queueCheckPrint(id, actor, { reprint: true }), 'already_printed')
+    await expectCode(assertPrintable(id), 'deferred_print_only')
+    expect(await peekNextNumber('operating')).toBe(20001)
+  })
+
+  it('requires explicit opt-in with no amount, and never edits a normal check', async () => {
+    await expectCode(createAndRecordCheck({ ...deferred(), amountDeferred: false }, actor), 'amount_invalid')
+    await expectCode(createAndRecordCheck({ ...deferred(), amountCents: 100 }, actor), 'amount_invalid')
+    await expectCode(createAndRecordCheck({ ...deferred(), payeeName: '' }, actor), 'payee_required')
+    await expectCode(createAndRecordCheck({ ...deferred(), category: 'auto_sales' }, actor), 'link_invalid')
+    expect(await peekNextNumber('operating')).toBe(20000)
+    const c = await recorded()
+    await expectCode(finalizeCheckAmount(c.id, 100, actor), 'not_deferred')
+    await expectCode(finalizeCheckAmount(link, 100, actor), 'not_found')
+    await expect(pg.query('UPDATE checks SET amount_cents = NULL WHERE id = $1', [c.id])).rejects.toThrow()
+  })
+
+  it('keeps old unfinished checks accessible and re-applying the migration preserves both types', async () => {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    await pg.query("UPDATE checks SET created_at = now() - interval '12 months' WHERE id = $1", [check.id])
+    const ordinary = await recorded()
+    await pg.exec(migration('0084_check_amount_later.sql'))
+    expect(await listUnfinishedDeferredChecks()).toMatchObject([{ id: check.id, amountCents: null }])
+    expect(await getCheckRow(ordinary.id)).toMatchObject({ amountDeferred: false, qbStatus: 'recorded', amountCents: 150034 })
+  })
+
+  it('never rolls back an occupied number after a lost insert response', async () => {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    expect(await releaseIfLast('operating', check.checkNumber)).toBe(false)
+    expect(await peekNextNumber('operating')).toBe(20001)
+  })
+
+  it('does not reserve operating check stock for the Auto Sales bank or for a mismatched payee', async () => {
+    await expectCode(createAndRecordCheck({ ...deferred(), linkedJobId: null, category: 'auto_sales' }, actor), 'bank_mismatch')
+    expect(await peekNextNumber('auto_sales')).toBe(500)
+    await expectCode(createAndRecordCheck({ ...deferred(), payeeName: 'Another Painter' }, actor), 'payee_mismatch')
+    expect(await peekNextNumber('operating')).toBe(20000)
+  })
+
+  it('fails closed on a failed QB lookup and keeps its raw response off the print bridge', async () => {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    const job = await sentAndClaimed(check.id)
+    h.findChecksByDocNumber.mockRejectedValueOnce(new Error('sensitive upstream response'))
+    const out = await renderClaimedJob((await getJob(job))!)
+    expect(out).toHaveProperty('refused')
+    expect(JSON.stringify(out)).not.toContain('sensitive upstream response')
+    expect((await getJob(job))?.error).not.toContain('sensitive upstream response')
+  })
+
+  it('rejects invalid amounts before saving, including coerced values and fractional cents', async () => {
+    const c = await printed()
+    for (const value of [true, null, '1500', {}, 0, -1, 0.1, 10000001, Infinity, NaN]) {
+      await expect(finalizeCheckAmount(c.id, value, actor)).rejects.toBeInstanceOf(CheckValidationError)
+    }
+    expect((await getCheckRow(c.id))?.amountCents).toBeNull()
+    expect(h.createCheckInQB).not.toHaveBeenCalled()
+  })
+
+  it('makes conflicting manager submissions mutually exclusive', async () => {
+    const { id } = await printed()
+    const results = await Promise.allSettled([finalizeCheckAmount(id, 65000, actor), finalizeCheckAmount(id, 90000, actor)])
+    expect(results.filter(r => r.status === 'rejected')).toMatchObject([{ reason: { code: 'amount_conflict' } }])
+    expect(h.createCheckInQB).toHaveBeenCalledTimes(1)
+    expect((await getCheckRow(id))?.amountCents).toBe(h.createCheckInQB.mock.calls[0][0].amountCents)
+  })
+
+  it('preserves the amount after a QB timeout and adopts a matching Purchase on retry, even with printing offline', async () => {
+    const { id } = await printed()
+    h.cfg.micrEnabled = false
+    h.createCheckInQB.mockRejectedValueOnce(new Error('timeout'))
+    expect((await finalizeCheckAmount(id, 150034, actor)).recorded).toBe(false)
+    expect(await listUnfinishedDeferredChecks()).toMatchObject([{ id, qbStatus: 'failed', amountCents: 150034 }])
+    await expectCode(finalizeCheckAmount(id, 190000, actor), 'amount_conflict')
+    h.findChecksByDocNumber.mockResolvedValue([qbRow()])
+    expect((await retryQbWrite(id, actor)).recorded).toBe(true)
+    expect(h.createCheckInQB).toHaveBeenCalledTimes(1)
+    expect(await events(id)).toContain('recorded_adopted')
+    expect(await jobsForCheck(id)).toHaveLength(1)
+  })
+
+  it('refuses changes of QB company before and after entering the amount', async () => {
+    const { id } = await printed()
+    h.cfg.qboRealmId = 'OTHER'
+    await expectCode(finalizeCheckAmount(id, 100, actor), 'realm_mismatch')
+    h.cfg.qboRealmId = 'REALM-PROD'
+    h.token.realmId = 'OTHER'
+    await expectCode(finalizeCheckAmount(id, 100, actor), 'realm_mismatch')
+    expect((await getCheckRow(id))?.amountCents).toBe(100)
+    h.cfg.qboRealmId = 'OTHER'
+    await expectCode(retryQbWrite(id, actor), 'realm_mismatch')
+    expect(h.createCheckInQB).not.toHaveBeenCalled()
+  })
+
+  it('stops on duplicate bank numbers before printing or if a conflict appeared after enqueue', async () => {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    h.findChecksByDocNumber.mockResolvedValue([qbRow()])
+    await expectCode(queueCheckPrint(check.id, actor), 'number_conflict')
+    h.findChecksByDocNumber.mockResolvedValueOnce([qbRow({ bankAccountId: '48' })])
+    const job = await sentAndClaimed(check.id)
+    expect(await renderClaimedJob((await getJob(job))!)).toHaveProperty('refused')
+    expect((await getJob(job))?.status).toBe('failed')
+    expect(h.createCheckInQB).not.toHaveBeenCalled()
+  })
+
+  it('rejects a mismatched check payload and permits retry only after the failed job', async () => {
+    const { check } = await createAndRecordCheck(deferred(), actor)
+    const first = await sentAndClaimed(check.id)
+    const row = (await getJob(first))!
+    const payload = row.payload as import('./render').CheckPrintPayload
+    payload.fields.find(f => f.key === 'amountBox')!.value = '$1.00'
+    expect(await renderClaimedJob(row)).toHaveProperty('refused')
+    const second = await sentAndClaimed(check.id)
+    await applyBridgeResult(second, 'submitted', null)
+    await resolvePrintJob(check.id, second, 'not_printed', actor)
+    await expectCode(queueCheckPrint(check.id, actor), 'print_in_progress')
+    await expectCode(finalizeCheckAmount(check.id, 100, actor), 'print_unconfirmed')
+    await resolvePrintJob(check.id, second, 'cleared', actor)
+    expect(await sentAndClaimed(check.id)).toBeTruthy()
+    expect(h.createCheckInQB).not.toHaveBeenCalled()
   })
 })

@@ -35,7 +35,8 @@ export const checks = pgTable(
     payeeQboEntityType: varchar('payee_qbo_entity_type', { length: 16 }).notNull().default('Vendor'), // which QBO list the id is in (migration 0055)
 
     // Money + purpose ---------------------------------------------------------
-    amountCents:     integer('amount_cents').notNull(),
+    amountCents:     integer('amount_cents'), // NULL only while awaiting a handwritten amount (0084)
+    amountDeferred:  boolean('amount_deferred').notNull().default(false),
     memo:            text('memo'),                                            // "What is this for?" — printed + QBO PrivateNote
     category:        varchar('category', { length: 24 }).notNull(),           // business-language category (see types.ts)
     expenseQboAccountId: varchar('expense_qbo_account_id', { length: 32 }).notNull(), // QBO expense Account.Id (mapped from category)
@@ -52,7 +53,7 @@ export const checks = pgTable(
     qboDocNumber:    varchar('qbo_doc_number', { length: 32 }),               // echo of the check number QBO stored
     qboSyncToken:    varchar('qbo_sync_token', { length: 32 }),
     realmId:         varchar('realm_id', { length: 32 }),                     // provenance (which QB company)
-    qbStatus:        varchar('qb_status', { length: 16 }).notNull().default('pending'), // pending | writing | recorded | failed | voided
+    qbStatus:        varchar('qb_status', { length: 16 }).notNull().default('pending'), // awaiting_amount | pending | writing | recorded | failed | voided
     qbError:         text('qb_error'),
 
     // Print state (independent of QB) -----------------------------------------

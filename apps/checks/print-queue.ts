@@ -79,6 +79,7 @@ export async function enqueuePrintJob(params: {
        WHERE NOT EXISTS (
          SELECT 1 FROM print_jobs WHERE check_id = ${params.checkId}::uuid AND status IN ('queued', 'claimed', 'submitted', 'stuck')
        )
+      ON CONFLICT DO NOTHING
       RETURNING *
     `)
     return toJob(rowsOf<Record<string, unknown>>(res)[0])

@@ -18,6 +18,7 @@ import { costRelevance, type EconomicCategory } from '@/apps/auto-sales/types'
 import { checks } from '@/apps/checks/schema'
 import { finObligations, finQbPurchases, finReceiptMatches, finSyncRuns, finTransactions } from './schema'
 import { isPurchaseTxnClass } from './txn-class'
+import { isCheckReadyForFinance } from './cash-checks'
 import { liveLinks, LINK_KINDS, type LinkKind, type LinkRow } from './purchase-links'
 import { rankMatches, type MatchSide, type MatchScore } from './purchase-match'
 import { countOnce, nodeKey, type CountedOnce, type PurchaseEdge, type PurchaseNode } from './purchase-ledger'
@@ -66,7 +67,7 @@ export async function getOwnerReconciliation(opts: { today: string; days?: numbe
   const windowStart = iso(utc(today) - days * DAY)
   const wideStart = iso(utc(windowStart) - 45 * DAY) // partners may sit a little outside the window
 
-  const [receiptsAll, txnsAll, checksAll, qbAll, eventsAll, obligations, links, receiptMatches, lastQbo] = await Promise.all([
+  const [receiptsAll, txnsAll, checkRows, qbAll, eventsAll, obligations, links, receiptMatches, lastQbo] = await Promise.all([
     db.select().from(businessReceipts).where(and(ne(businessReceipts.status, 'rejected'), gte(businessReceipts.createdAt, new Date(utc(wideStart))))),
     db.select().from(finTransactions).where(and(eq(finTransactions.direction, 'out'), eq(finTransactions.removed, false), gte(finTransactions.txnDate, wideStart))),
     db.select().from(checks).where(and(ne(checks.qbStatus, 'voided'), gte(checks.checkDate, wideStart))),
@@ -78,6 +79,7 @@ export async function getOwnerReconciliation(opts: { today: string; days?: numbe
     db.select({ at: finSyncRuns.finishedAt, summary: finSyncRuns.summary }).from(finSyncRuns).where(and(eq(finSyncRuns.source, 'qbo'), eq(finSyncRuns.status, 'ok'))).orderBy(desc(finSyncRuns.startedAt)).limit(1),
   ])
   const receipts = receiptsAll.filter((r) => isCompleteStatus(r.status))
+  const checksAll = checkRows.filter(isCheckReadyForFinance)
   const txns = txnsAll.filter((t) => !t.pending)
   const qb = qbAll.filter((q) => !q.missingSince)
   const reversed = new Set(eventsAll.map((e) => e.reversesEventId).filter(Boolean) as string[])

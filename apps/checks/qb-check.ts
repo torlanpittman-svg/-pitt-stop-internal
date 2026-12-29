@@ -92,7 +92,7 @@ export async function createCheckInQB(p: CreateCheckParams): Promise<WrittenChec
 /** Every Purchase/Check QuickBooks already holds with this exact DocNumber (any bank account). */
 export async function findChecksByDocNumber(docNumber: string): Promise<WrittenCheck[]> {
   const res = await queryQBO<{ Purchase?: QbPurchase[] }>(
-    `SELECT * FROM Purchase WHERE DocNumber = '${qboEscape(docNumber)}'`,
+    `SELECT * FROM Purchase WHERE DocNumber = '${qboEscape(docNumber)}'`, { requireResponse: true },
   )
   return (res.Purchase ?? []).filter((p) => p.PaymentType === 'Check').map(summarize)
 }
