@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server'
 import { getReceipt, claimRetryExtraction, applyRetryExtraction, releaseRetryClaim, possibleDuplicateFor, consumeRateLimit, RATE_LIMITS } from '@/apps/expenses/db'
 import { canFileReceipt, type Uploader } from '@/apps/expenses/authz'
 import { extractExpense } from '@/apps/expenses/ai'
-import { matchPaymentSource } from '@/apps/expenses/payment'
+import { matchPaymentSource, resumedPaymentChoice } from '@/apps/expenses/payment'
 import { errorCode } from '@/apps/expenses/errors'
 import { isImageType } from '@/apps/expenses/upload-validation'
 import { storedExtras } from '@/apps/expenses/view'
@@ -19,11 +19,9 @@ export async function extractSavedReceipt(id: string, uploader: Uploader, captur
     return NextResponse.json({ ok: false, error: 'Not your receipt.' }, { status: 403 })
   }
   // Already read (a resume after the read finished): return the current proposal without another AI call.
-  // Re-derive the payment source from what was stored (method + card ending); the brand isn't persisted, so
-  // this only auto-selects on the unambiguous ending — a manual choice always wins (client guards it).
   if (row.aiStatus === 'extracted') {
     const present = (row.confidence && typeof row.confidence === 'object' ? row.confidence : {}) as Record<string, boolean>
-    const paymentChoice = matchPaymentSource({ method: row.paymentMethod, brand: null, cardLast4: row.paymentLast4 })
+    const paymentChoice = resumedPaymentChoice(row)
     return NextResponse.json({ ok: true, aiStatus: 'extracted', proposal: { vendor: row.vendor, date: row.receiptDate, totalCents: row.totalCents, categoryKey: row.category, paymentChoice, present, ...storedExtras(row) }, possibleDuplicate: await dupHint(id) })
   }
 

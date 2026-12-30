@@ -27,12 +27,12 @@ const scanReq = () => {
 beforeEach(() => vi.clearAllMocks())
 
 describe('auto-sales scan — shared payment-source match', () => {
-  it('resolves an approved card ending to its bank + returns the card ending SEPARATELY', async () => {
-    asMock(extractReceipt).mockResolvedValue({ status: 'extracted', model: 'gpt-4o', raw: {}, extraction: { ...EXTRACTION, paymentMethod: 'card', cardBrand: 'discover', paymentLast4: '1068' } })
+  it.each(['5646', '1068'])('maps Extraco %s to its bank and keeps the actual card ending', async (paymentLast4) => {
+    asMock(extractReceipt).mockResolvedValue({ status: 'extracted', model: 'gpt-4o', raw: {}, extraction: { ...EXTRACTION, paymentMethod: 'card', cardBrand: 'discover', paymentLast4 } })
     const j = await (await POST(scanReq())).json()
     expect(j.ok).toBe(true)
-    expect(j.matchedAccountRef).toBe('*5600')   // Extraco debit ••1068 → Extraco checking *5600
-    expect(j.matchedCardLast4).toBe('1068')     // card ending returned separately from the bank
+    expect(j.matchedAccountRef).toBe('*5600')
+    expect(j.matchedCardLast4).toBe(paymentLast4)
   })
 
   it('the two AMB cards both resolve to *2649 but keep distinct card endings', async () => {

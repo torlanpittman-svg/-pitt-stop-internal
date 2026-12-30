@@ -6,8 +6,8 @@ import type { FundingSource, PaymentMethod } from './types'
 //   - Auto Sales per-vehicle expenses (apps/auto-sales)
 // A future payment-source change (new card, new ending, new bank) is edited here and takes effect in both.
 //
-// The SIX approved BUSINESS payment sources, plus Cash / Personal / Other (and "unpaid" as a secondary):
-//   1. Extraco debit card       — Discover ending 1068   → Extraco checking *5600
+// Current business sources, plus Cash / Personal / Other (and "unpaid" as a secondary):
+//   1. Extraco debit card       — Discover ending 5646 (replaced 1068) → Extraco checking *5600
 //   2. American Momentum debit  — Mastercard ending 0022 → AMB checking *2649
 //   3. American Momentum debit  — Mastercard ending 0320 → AMB checking *2649
 //   4. American Momentum check  — account ending 2649
@@ -27,8 +27,8 @@ import type { FundingSource, PaymentMethod } from './types'
 
 export const OTHER_PAYMENT_MAX_LENGTH = 34
 
-// ── "Other" payment source (a real card/account that is not one of the five approved sources — e.g. the
-// business Amex). The DESCRIPTION is free text and is preserved verbatim, but funding is NEVER inferred from
+// ── "Other" payment source (a card/account outside the registry).
+// The DESCRIPTION is free text and is preserved verbatim, but funding is NEVER inferred from
 // it: the person says explicitly whose money it was, and, for business money, which instrument was used.
 // 'unclassified' is a legitimate answer ("not sure") — it saves the receipt and leaves it clearly flagged.
 export const OTHER_PAYMENT_FUNDINGS = [
@@ -51,6 +51,7 @@ const OTHER_PREFIX = 'other:'
 
 export interface PaymentSource {
   readonly key: string
+  readonly retired?: boolean
   readonly label: string
   readonly funding: FundingSource
   readonly method: PaymentMethod | null
@@ -64,7 +65,8 @@ export interface PaymentSource {
 }
 
 export const RECEIPT_PAYMENT_CHOICES: readonly PaymentSource[] = [
-  { key: 'extraco_debit',  label: 'Extraco debit ••1068', funding: 'business', method: 'card',  brand: 'discover',   cardLast4: '1068', accountEnding: null,   accountRef: '*5600', settlement: 'bank' },
+  { key: 'extraco_debit_5646', label: 'Extraco debit ••5646', funding: 'business', method: 'card', brand: 'discover', cardLast4: '5646', accountEnding: null, accountRef: '*5600', settlement: 'bank' },
+  { key: 'extraco_debit',  label: 'Extraco debit ••1068', funding: 'business', method: 'card',  brand: 'discover',   cardLast4: '1068', accountEnding: null,   accountRef: '*5600', settlement: 'bank', retired: true },
   { key: 'amb_debit_0022', label: 'AMB debit ••0022',     funding: 'business', method: 'card',  brand: 'mastercard', cardLast4: '0022', accountEnding: null,   accountRef: '*2649', settlement: 'bank' },
   { key: 'amb_debit_0320', label: 'AMB debit ••0320',     funding: 'business', method: 'card',  brand: 'mastercard', cardLast4: '0320', accountEnding: null,   accountRef: '*2649', settlement: 'bank' },
   { key: 'amb_check',      label: 'AMB check ••2649',     funding: 'business', method: 'check', brand: null,         cardLast4: null,   accountEnding: '2649', accountRef: '*2649', settlement: 'bank' },
@@ -74,6 +76,11 @@ export const RECEIPT_PAYMENT_CHOICES: readonly PaymentSource[] = [
   { key: 'personal',       label: 'Personal',             funding: 'personal', method: null,    brand: null,         cardLast4: null,   accountEnding: null,   accountRef: null,    settlement: null },
   { key: 'other',          label: 'Other',                funding: 'unknown',  method: null,    brand: null,         cardLast4: null,   accountEnding: null,   accountRef: null,    settlement: null },
 ] as const
+
+/** Keep replaced cards on older scans and stored receipts, but out of the usual list of choices. */
+export function paymentChoicesFor(receiptKey: string): readonly PaymentSource[] {
+  return RECEIPT_PAYMENT_CHOICES.filter(p => !p.retired || p.key === receiptKey)
+}
 
 /** The approved business sources only (for the deterministic match — never Cash/Personal/Other). */
 const BUSINESS_SOURCES = RECEIPT_PAYMENT_CHOICES.filter((p) => p.funding === 'business' && p.accountRef)
@@ -223,6 +230,18 @@ export function matchPaymentSource(e: PaymentEvidence): string | null {
     if (check) return check.key
   }
   return null                                                // mastercard-alone / check-alone / unknown → unresolved
+}
+
+/** A retry must keep the original brand and split-tender guards. Use the saved ending, never
+ *  replace a correction with a different card from the scan. Only the choice key goes to the client. */
+export function resumedPaymentChoice(row: { paymentMethod: string | null; paymentLast4: string | null; aiExtracted: unknown }): string | null {
+  const scan = row.aiExtracted
+  let brand: string | null = null
+  if (scan && typeof scan === 'object' && row.paymentLast4 && 'paymentLast4' in scan && scan.paymentLast4 === row.paymentLast4) {
+    if ('paymentMethod' in scan && scan.paymentMethod === 'multiple') return null
+    if ('cardBrand' in scan && typeof scan.cardBrand === 'string') brand = scan.cardBrand
+  }
+  return matchPaymentSource({ method: row.paymentMethod, brand, cardLast4: row.paymentLast4 })
 }
 
 /** The card ending of the matched source (or null) — stored SEPARATELY from the bank account (Auto Sales). */

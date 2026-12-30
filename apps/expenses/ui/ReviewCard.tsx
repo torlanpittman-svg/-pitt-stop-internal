@@ -27,7 +27,7 @@ import { assignReceiptVehicleAction, unassignReceiptVehicleAction } from '@/apps
 import type { ReceiptVehicleView } from '@/apps/expenses/vehicle-link'
 import type { ReviewCardData } from '@/apps/expenses/view'
 import {
-  OTHER_PAYMENT_MAX_LENGTH, OTHER_PAYMENT_FUNDINGS, OTHER_PAYMENT_METHODS, RECEIPT_PAYMENT_CHOICES,
+  OTHER_PAYMENT_MAX_LENGTH, OTHER_PAYMENT_FUNDINGS, OTHER_PAYMENT_METHODS, paymentChoicesFor,
   otherPaymentDescription, otherPaymentFunding, receiptPaymentChoice, receiptPaymentLabel,
 } from '@/apps/expenses/payment'
 
@@ -214,7 +214,7 @@ export default function ReviewCard({ r, vehicles = [], allocations = [], vehicle
               else if (!otherFunding) setOtherFunding('unclassified') // explicit default — the select never implies a classification nobody made
             }} disabled={decided} className={box}>
               <option value="">{receiptPaymentLabel(r)} (existing details)</option>
-              {RECEIPT_PAYMENT_CHOICES.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
+              {paymentChoicesFor(receiptPaymentChoice(r)).map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
               <option value="unpaid">Not paid yet</option>
             </select>
           </label>

@@ -1,20 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import { decideFiling } from './types'
 import {
-  RECEIPT_PAYMENT_CHOICES, resolveReceiptPayment, receiptPaymentChoice, receiptPaymentLabel,
-  matchPaymentSource, matchedAccountRef, matchedCardLast4, autoSelectPayment,
+  RECEIPT_PAYMENT_CHOICES, paymentChoicesFor, resolveReceiptPayment, receiptPaymentChoice, receiptPaymentLabel,
+  matchPaymentSource, matchedAccountRef, matchedCardLast4, autoSelectPayment, resumedPaymentChoice,
   otherPaymentDescription, otherPaymentFunding, OTHER_PAYMENT_FUNDINGS, isCreditSettledRef,
 } from './payment'
 
-// ── The six approved business sources + Cash/Personal/Other, defined ONCE and shared by both workflows. ──
-describe('payment registry — the six approved sources', () => {
-  it('lists exactly the six business sources (2 AMB debit cards, Extraco debit, 2 checks, the Amex) + cash/personal/other', () => {
-    expect(RECEIPT_PAYMENT_CHOICES.map((p) => p.key)).toEqual([
-      'extraco_debit', 'amb_debit_0022', 'amb_debit_0320', 'amb_check', 'extraco_check', 'amex', 'cash', 'personal', 'other',
+describe('payment registry — current sources and replaced cards', () => {
+  it('offers the six current business sources + cash/personal/other on a new receipt', () => {
+    expect(paymentChoicesFor('').map((p) => p.key)).toEqual([
+      'extraco_debit_5646', 'amb_debit_0022', 'amb_debit_0320', 'amb_check', 'extraco_check', 'amex', 'cash', 'personal', 'other',
     ])
     // Card endings are stored SEPARATELY from checking-account endings — never conflated.
     const cards = RECEIPT_PAYMENT_CHOICES.filter((p) => p.method === 'card')
-    expect(cards.map((c) => c.cardLast4)).toEqual(['1068', '0022', '0320', '5008'])
+    expect(cards.map((c) => c.cardLast4)).toEqual(['5646', '1068', '0022', '0320', '5008'])
     expect(cards.every((c) => c.accountEnding === null)).toBe(true)
     const checks = RECEIPT_PAYMENT_CHOICES.filter((p) => p.method === 'check')
     expect(checks.map((c) => c.accountEnding)).toEqual(['2649', '5600'])
@@ -22,6 +21,7 @@ describe('payment registry — the six approved sources', () => {
   })
 
   it.each([
+    ['extraco_debit_5646', '*5600', 'card', '5646'],
     ['extraco_debit', '*5600', 'card', '1068'], ['amb_debit_0022', '*2649', 'card', '0022'],
     ['amb_debit_0320', '*2649', 'card', '0320'], ['amb_check', '*2649', 'check', null],
     ['extraco_check', '*5600', 'check', null], ['amex', 'amex', 'card', '5008'], ['cash', 'cash', 'cash', null],
@@ -29,6 +29,19 @@ describe('payment registry — the six approved sources', () => {
     const r = resolveReceiptPayment(key)
     expect(r).toEqual({ ok: true, payment: { funding: 'business', accountRef, paymentMethod: method, paymentLast4: last4 } })
     if (r.ok) expect(receiptPaymentChoice(r.payment)).toBe(key)
+  })
+
+  it('shows the replaced Extraco card only when the receipt identifies it', () => {
+    expect(paymentChoicesFor('extraco_debit_5646').some(p => p.cardLast4 === '1068')).toBe(false)
+    expect(paymentChoicesFor('extraco_debit').find(p => p.key === 'extraco_debit')?.label).toBe('Extraco debit ••1068')
+    expect(receiptPaymentLabel({ funding: 'business', paymentMethod: 'card', accountRef: '*5600', paymentLast4: '5646' })).toBe('Extraco debit ••5646')
+  })
+
+  it('keeps a corrected ending on resume and does not promote free-text payment descriptions', () => {
+    const aiExtracted = { paymentMethod: 'card', cardBrand: 'mastercard', paymentLast4: '0320' }
+    expect(resumedPaymentChoice({ paymentMethod: 'card', paymentLast4: '5646', aiExtracted })).toBe('extraco_debit_5646')
+    expect(resumedPaymentChoice({ paymentMethod: 'card', paymentLast4: null, aiExtracted })).toBeNull()
+    expect(receiptPaymentChoice({ funding: 'business', paymentMethod: 'card', accountRef: 'other:Extraco debit 5646', paymentLast4: null })).toBe('other')
   })
 
   it('the two AMB debit cards share *2649 but are distinguished by card ending', () => {
@@ -88,7 +101,7 @@ describe('business Amex ••5008 (Business Platinum)', () => {
     }
     const settlement = (k: string) => RECEIPT_PAYMENT_CHOICES.find((p) => p.key === k)!.settlement
     expect(settlement('amex')).toBe('credit')
-    for (const k of ['extraco_debit', 'amb_debit_0022', 'amb_debit_0320', 'amb_check', 'extraco_check', 'cash']) {
+    for (const k of ['extraco_debit_5646', 'extraco_debit', 'amb_debit_0022', 'amb_debit_0320', 'amb_check', 'extraco_check', 'cash']) {
       expect(settlement(k)).toBe('bank')
     }
     expect(settlement('personal')).toBeNull()
@@ -212,6 +225,14 @@ describe('historical payment values are preserved, not reclassified', () => {
 const ev = (o: Partial<{ method: string | null; brand: string | null; cardLast4: string | null; accountEnding: string | null }>) => ({ method: null, brand: null, cardLast4: null, accountEnding: null, ...o })
 
 describe('matchPaymentSource — identifies a source only from sufficient, unambiguous evidence', () => {
+  it('recognizes Extraco 5646 with or without a brand and leaves conflicting evidence unresolved', () => {
+    const card = ev({ method: 'card', brand: 'Discover', cardLast4: '5646' })
+    expect(matchPaymentSource(card)).toBe('extraco_debit_5646')
+    expect(matchPaymentSource({ ...card, brand: null })).toBe('extraco_debit_5646')
+    expect(matchPaymentSource({ ...card, brand: 'Visa' })).toBeNull()
+    expect(matchPaymentSource({ ...card, method: 'multiple' })).toBeNull()
+    expect(matchPaymentSource(ev({ method: 'check', accountEnding: '5646' }))).toBeNull()
+  })
   it('each approved card matches by its printed last-4 (with a consistent or absent brand)', () => {
     expect(matchPaymentSource(ev({ method: 'card', brand: 'discover', cardLast4: '1068' }))).toBe('extraco_debit')
     expect(matchPaymentSource(ev({ method: 'card', brand: 'mastercard', cardLast4: '0022' }))).toBe('amb_debit_0022')
@@ -276,7 +297,7 @@ describe('matchedAccountRef + matchedCardLast4 — Auto Sales stores card ending
     expect(matchedAccountRef(ev({ method: 'check' }))).toBeNull()
     expect(matchedAccountRef(ev({ method: 'card', cardLast4: '9999' }))).toBeNull()
   })
-  it('the card ending is 0022/0320/1068 for cards, but NULL for a check source (checks have no card)', () => {
+  it('keeps the printed card ending for cards, but NULL for a check source (checks have no card)', () => {
     expect(matchedCardLast4(ev({ method: 'card', brand: 'mastercard', cardLast4: '0022' }))).toBe('0022')
     expect(matchedCardLast4(ev({ method: 'card', brand: 'mastercard', cardLast4: '0320' }))).toBe('0320')
     expect(matchedCardLast4(ev({ method: 'card', brand: 'discover', cardLast4: '1068' }))).toBe('1068')

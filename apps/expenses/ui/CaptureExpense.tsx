@@ -24,7 +24,7 @@ import JobPicker, { type PickedJob } from './JobPicker'
 import VehiclePicker, { type PickedVehicle, type VehicleOption } from './VehiclePicker'
 import {
   OTHER_PAYMENT_MAX_LENGTH, OTHER_PAYMENT_FUNDINGS, OTHER_PAYMENT_METHODS, RECEIPT_PAYMENT_CHOICES,
-  resolveReceiptPayment, autoSelectPayment,
+  resolveReceiptPayment, autoSelectPayment, paymentChoicesFor,
 } from '@/apps/expenses/payment'
 
 export type { VehicleOption }
@@ -115,7 +115,7 @@ export default function CaptureExpense({ vehicles = [], job: startJob = null }: 
   const [otherFunding, setOtherFunding] = useState('')
   const [otherPaymentMethod, setOtherPaymentMethod] = useState('')
   const paymentTouched = useRef(false)          // set once the employee picks a payment — protects a manual choice
-  const [paymentAuto, setPaymentAuto] = useState(false) // the current selection came from the receipt read
+  const [scannedChoice, setScannedChoice] = useState('') // Keep a replaced card available on its own scan, even after Back.
   // Confirmed purchase facts. `touched` marks fields the employee changed — a late read never overwrites them.
   const [vendor, setVendor] = useState(''); const vendorT = useRef(false)
   const [date, setDate] = useState(''); const dateT = useRef(false)
@@ -152,7 +152,7 @@ export default function CaptureExpense({ vehicles = [], job: startJob = null }: 
     setStarted(false); setStep(firstStep); setPickErr(null); setKind('photo'); setPasteOpen(false); setPasteText('')
     setJob(startJob); setReadExtras({}); setDateConfirmed(false); setDescription('')
     setSaveState('uploading'); setReadState('idle'); setSaved(null); setPossibleDup(false); setDupChoice('')
-    setEntity(startJob ? 'detail' : ''); setCategoryMode('single'); setCategoryKey(''); setPaymentChoice(''); setOtherPayment(''); setOtherFunding(''); setOtherPaymentMethod(''); paymentTouched.current = false; setPaymentAuto(false)
+    setEntity(startJob ? 'detail' : ''); setCategoryMode('single'); setCategoryKey(''); setPaymentChoice(''); setOtherPayment(''); setOtherFunding(''); setOtherPaymentMethod(''); paymentTouched.current = false; setScannedChoice('')
     setVendor(''); setDate(''); setTotal(''); vendorT.current = false; dateT.current = false; totalT.current = false
     setShowExtras(false); setVehicle(null); setNote(''); setSaveErr(null); setResult(null)
     captureId.current = ""; setReadAttempts(0)
@@ -171,7 +171,8 @@ export default function CaptureExpense({ vehicles = [], job: startJob = null }: 
     // Auto-select the matching payment bubble the receipt identified — never over a choice the employee made
     // (shared, unit-tested guard: a late/retry read can't overwrite a manual selection).
     const sel = autoSelectPayment(paymentChoice, paymentTouched.current, p.paymentChoice)
-    if (sel.auto) { setPaymentChoice(sel.choice); setPaymentAuto(true) }
+    setScannedChoice(p.paymentChoice ?? '')
+    if (sel.auto) setPaymentChoice(sel.choice)
   }
 
   async function runExtract(receiptId: string, token?: string) {
@@ -408,14 +409,13 @@ export default function CaptureExpense({ vehicles = [], job: startJob = null }: 
   }
 
   if (step === 'q3') {
-    // paymentAuto is cleared the moment the employee picks anything, so it alone reflects "still auto-selected".
-    const autoLabel = paymentAuto && paymentChoice ? (RECEIPT_PAYMENT_CHOICES.find((c) => c.key === paymentChoice)?.label ?? '') : ''
-    const pick = (key: string) => { paymentTouched.current = true; setPaymentAuto(false); setPaymentChoice(key); setSaveErr(null) }
+    const autoLabel = scannedChoice && scannedChoice === paymentChoice ? (RECEIPT_PAYMENT_CHOICES.find((c) => c.key === paymentChoice)?.label ?? '') : ''
+    const pick = (key: string) => { paymentTouched.current = true; setPaymentChoice(key); setSaveErr(null) }
     return (
       <StepShell title="How did we pay for it?" onBack={() => setStep('q2')} {...shell}>
         <div className="space-y-3">
           {autoLabel && <p className="text-emerald-400 text-sm">Read from the receipt: <span className="font-semibold">{autoLabel}</span> — tap to confirm, or pick another.</p>}
-          {RECEIPT_PAYMENT_CHOICES.map((c) => (
+          {paymentChoicesFor(scannedChoice).map((c) => (
             <Bubble key={c.key} selected={paymentChoice === c.key}
               onClick={() => { pick(c.key); if (c.key !== 'other') { setOtherPayment(''); setOtherFunding(''); setOtherPaymentMethod(''); setStep('confirm') } }}>{c.label}</Bubble>
           ))}

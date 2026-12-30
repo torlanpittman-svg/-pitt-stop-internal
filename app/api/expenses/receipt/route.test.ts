@@ -134,6 +134,17 @@ describe('fast-save upload route', () => {
     expect(asMock(db.createPendingReceipt)).not.toHaveBeenCalled()
   })
 
+  it('keeps conflicting brand evidence unresolved when retrying the same capture', async () => {
+    asMock(db.findReceiptByCaptureId).mockResolvedValue({
+      id: 'rec-1', uploadedByKey: null, aiStatus: 'extracted', paymentMethod: 'card', paymentLast4: '5646',
+      aiExtracted: { cardBrand: 'visa', paymentLast4: '5646' },
+    })
+    const j = await (await POST(uploadReq(JPEG, { captureId: 'cap-1' }))).json()
+    expect(j.resumed).toBe(true)
+    expect(j.proposal.paymentChoice).toBeNull()
+    expect(db.createPendingReceipt).not.toHaveBeenCalled()
+  })
+
   it('IDENTICAL bytes from a DIFFERENT capture → already captured (no id/token handed out)', async () => {
     asMock(db.findActiveReceiptByHash).mockResolvedValue({ id: 'other-7', captureId: 'someone-else' })
     const res = await POST(uploadReq(JPEG, { captureId: 'mine' }))

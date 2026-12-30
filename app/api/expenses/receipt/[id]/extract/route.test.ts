@@ -71,6 +71,9 @@ describe('extract route', () => {
     asMock(extractExpense).mockResolvedValue({ status: 'extracted', model: 'gpt-4o', raw: {}, extraction: { ...EXTRACTION, paymentMethod: 'card', cardBrand: 'mastercard', paymentLast4: '0022' } })
     let j = await (await POST(req(), { params })).json()
     expect(j.proposal.paymentChoice).toBe('amb_debit_0022')
+    asMock(extractExpense).mockResolvedValue({ status: 'extracted', model: 'gpt-4o', raw: {}, extraction: { ...EXTRACTION, paymentMethod: 'card', cardBrand: 'Discover', paymentLast4: '5646' } })
+    j = await (await POST(req(), { params })).json()
+    expect(j.proposal.paymentChoice).toBe('extraco_debit_5646')
     // A check alone can't identify the bank → no auto-select.
     asMock(extractExpense).mockResolvedValue({ status: 'extracted', model: 'gpt-4o', raw: {}, extraction: { ...EXTRACTION, paymentMethod: 'check', cardBrand: null, paymentLast4: null } })
     j = await (await POST(req(), { params })).json()
@@ -91,6 +94,22 @@ describe('extract route', () => {
     expect(res.status).toBe(409)
     expect((await res.json()).busy).toBe(true)
     expect(asMock(extractExpense)).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['card', 'discover', 'extraco_debit_5646'],
+    ['card', 'visa', null],
+    ['multiple', 'discover', null],
+  ])('resumes 5646 with the same payment evidence (%s, %s)', async (paymentMethod, cardBrand, expected) => {
+    asMock(db.getReceipt).mockResolvedValue({
+      id: 'rec-1', uploadedByKey: 'darryl', aiStatus: 'extracted',
+      paymentMethod: paymentMethod === 'multiple' ? null : paymentMethod, paymentLast4: '5646',
+      aiExtracted: { paymentMethod, cardBrand, paymentLast4: '5646' },
+    })
+    const j = await (await POST(req(), { params })).json()
+    expect(j.proposal.paymentChoice).toBe(expected)
+    expect(j.proposal).not.toHaveProperty('aiExtracted')
+    expect(extractExpense).not.toHaveBeenCalled()
   })
 
   it('an already-read receipt returns its proposal WITHOUT another AI call (resume)', async () => {
